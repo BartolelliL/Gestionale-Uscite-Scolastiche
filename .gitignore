@@ -1,0 +1,14 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS and tooling
+.DS_Store
+node_modules/
+
+# Supabase CLI temporary local state
+supabase/.temp/
+supabase/.branches/

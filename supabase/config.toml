@@ -1,0 +1,2 @@
+[functions.admin-members]
+verify_jwt = false

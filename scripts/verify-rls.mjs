@@ -1,0 +1,1305 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { buildKeyHeaders } from './test-credential-lock.mjs';
+
+const SAMPLE_PDF_BYTES = Buffer.from(
+  '%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n',
+  'utf8',
+);
+const SAMPLE_HTML_BYTES = Buffer.from('<!doctype html><html><body>blocked</body></html>', 'utf8');
+const JWT_LIKE_GLOBAL_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
+const OPAQUE_KEY_GLOBAL_RE = /\bsb_(?:secret|publishable)_[A-Za-z0-9_-]+/g;
+const SIGNED_TOKEN_GLOBAL_RE = /([?&]token=)[^&\s"']+/gi;
+
+function makeStrongPassword() {
+  return `${randomBytes(18).toString('base64url')}!A1a`;
+}
+
+function sanitizeMessage(rawText, secrets = []) {
+  if (!rawText) return '';
+  let clean = String(rawText).replace(/\s+/g, ' ').trim();
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length >= 4) {
+      clean = clean.split(secret).join('[REDACTED]');
+    }
+  }
+  clean = clean
+    .replace(JWT_LIKE_GLOBAL_RE, '[REDACTED_JWT]')
+    .replace(OPAQUE_KEY_GLOBAL_RE, '[REDACTED_KEY]')
+    .replace(SIGNED_TOKEN_GLOBAL_RE, '$1[REDACTED]');
+  return clean.slice(0, 220);
+}
+
+async function parseResponseBody(res, secrets) {
+  const text = await res.text();
+  if (!text) return { data: null, detail: '' };
+
+  try {
+    const data = JSON.parse(text);
+    const rawDetail =
+      data?.error_description ||
+      data?.msg ||
+      data?.message ||
+      data?.error ||
+      data?.hint ||
+      '';
+    return { data, detail: sanitizeMessage(rawDetail, secrets) };
+  } catch {
+    return { data: null, detail: sanitizeMessage(text, secrets) };
+  }
+}
+
+async function apiRequest(fetchImpl, baseUrl, path, { method = 'GET', headers, body, secrets = [] }) {
+  const url = `${baseUrl}${path}`;
+  const options = { method, headers };
+  if (body !== undefined) {
+    options.body = body instanceof Uint8Array ? body : JSON.stringify(body);
+  }
+
+  const res = await fetchImpl(url, options);
+  const { data, detail } = await parseResponseBody(res, secrets);
+  return { ok: res.ok, status: res.status, data, detail };
+}
+
+function firstRow(data) {
+  if (Array.isArray(data)) return data[0] ?? null;
+  if (data && typeof data === 'object') return data;
+  return null;
+}
+
+function isBlockedRead(res) {
+  return (
+    res.status === 401 ||
+    res.status === 403 ||
+    (res.status === 200 && Array.isArray(res.data) && res.data.length === 0)
+  );
+}
+
+function isBlockedMutation(res) {
+  return !res.ok || (Array.isArray(res.data) && res.data.length === 0);
+}
+
+function extractSignedUrl(data) {
+  if (!data || typeof data !== 'object') return '';
+  return String(data.signedURL || data.signedUrl || '').trim();
+}
+
+function printSummary(results, passed, logger) {
+  logger.log('\nGroup Hub — Live RLS & Storage Verification');
+  logger.log('='.repeat(72));
+  for (const item of results) {
+    const badge = item.skipped ? 'SKIP' : item.ok ? 'PASS' : 'FAIL';
+    logger.log(`[${badge}] ${item.id}. ${item.name} — ${item.detail}`);
+  }
+  logger.log('='.repeat(72));
+
+  const skippedCount = results.filter((r) => r.skipped).length;
+  const activePassedCount = results.filter((r) => !r.skipped && r.ok).length;
+  if (passed) {
+    const suffix = skippedCount > 0 ? ` (${skippedCount} SKIPPED)` : '';
+    logger.log(`Result: ALL ${activePassedCount} ACTIVE CHECKS PASSED${suffix}\n`);
+  } else {
+    logger.log('Result: FAILED (see above)\n');
+  }
+}
+
+/**
+ * Runs the 12-check live RLS, Storage, and Edge Function isolation verification suite
+ * against a Supabase project (or mock server) and always removes all disposable state.
+ */
+export async function runRlsVerificationSuite({
+  supabaseUrl,
+  publicKey,
+  secretKey,
+  adminEmail = '',
+  adminPassword = '',
+  fetchImpl = globalThis.fetch,
+  logger = console,
+}) {
+  if (!supabaseUrl || !publicKey || !secretKey) {
+    throw new Error('supabaseUrl, publicKey, and secretKey are required.');
+  }
+
+  const baseUrl = String(supabaseUrl).trim().replace(/\/+$/, '');
+  const hex = randomBytes(6).toString('hex');
+  const tempAdminEmail = `rls-admin-${hex}@example.com`;
+  const tempAdminPassword = makeStrongPassword();
+  const memberAEmail = `rls-member-a-${hex}@example.com`;
+  const memberAPassword = makeStrongPassword();
+  const memberBEmail = `rls-member-b-${hex}@example.com`;
+  const memberBPassword = makeStrongPassword();
+
+  const secretsToRedact = [
+    publicKey,
+    secretKey,
+    tempAdminPassword,
+    memberAPassword,
+    memberBPassword,
+  ];
+  if (typeof adminPassword === 'string' && adminPassword.length > 0) {
+    secretsToRedact.push(adminPassword);
+  }
+
+  const results = [];
+  const record = (id, name, ok, detail, skipped = false) => {
+    results.push({ id, name, ok, skipped, detail: sanitizeMessage(detail, secretsToRedact) });
+  };
+
+  let createdTempAdmin = false;
+  let tempAdminId = null;
+  let adminId = null;
+  let adminToken = null;
+  let memberAId = null;
+  let memberBId = null;
+  let accessTokenA = null;
+  let accessTokenB = null;
+  let eventId = null;
+  let reqId = null;
+  let paymentId = null;
+  let uploadId = null;
+  let uploadedFilePath = null;
+  const uploadedPaths = [];
+  const extraEventIds = [];
+  const extraUserIds = [];
+
+  const loginWithPassword = (email, password) =>
+    apiRequest(fetchImpl, baseUrl, '/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      headers: buildKeyHeaders(publicKey),
+      body: { email, password },
+      secrets: secretsToRedact,
+    });
+
+  const runEdgeFunctionCheck = async (tokenA) => {
+    const edgeRes = await apiRequest(fetchImpl, baseUrl, '/functions/v1/admin-members', {
+      method: 'POST',
+      headers: buildKeyHeaders(publicKey, tokenA),
+      body: {
+        action: 'create_member',
+        email: `rls-ef-probe-${hex}@example.com`,
+        full_name: 'Blocked Probe',
+      },
+      secrets: secretsToRedact,
+    });
+
+    const unexpectedCreatedId = edgeRes.data?.member?.id ?? null;
+    if (unexpectedCreatedId) {
+      extraUserIds.push(unexpectedCreatedId);
+    }
+
+    if (edgeRes.status === 404) {
+      return {
+        ok: true,
+        skipped: true,
+        detail: 'Edge Function not deployed yet (HTTP 404)',
+      };
+    }
+    if (edgeRes.status === 403) {
+      return {
+        ok: true,
+        skipped: false,
+        detail: 'Rejected Member A with HTTP 403',
+      };
+    }
+    return {
+      ok: false,
+      skipped: false,
+      detail: `Expected HTTP 403 (or 404 if undeployed), got HTTP ${edgeRes.status}${edgeRes.detail ? `: ${edgeRes.detail}` : ''}`,
+    };
+  };
+
+  try {
+    // Setup 1: Detect existing admin or create disposable temporary admin
+    const adminCheckRes = await apiRequest(
+      fetchImpl,
+      baseUrl,
+      '/rest/v1/profiles?role=eq.admin&select=id,email',
+      {
+        method: 'GET',
+        headers: buildKeyHeaders(secretKey),
+        secrets: secretsToRedact,
+      },
+    );
+    if (!adminCheckRes.ok || !Array.isArray(adminCheckRes.data)) {
+      throw new Error(
+        `Setup failed checking admin profile (HTTP ${adminCheckRes.status}${adminCheckRes.detail ? `: ${adminCheckRes.detail}` : ''})`,
+      );
+    }
+
+    if (adminCheckRes.data.length === 0) {
+      const createAdminRes = await apiRequest(fetchImpl, baseUrl, '/auth/v1/admin/users', {
+        method: 'POST',
+        headers: buildKeyHeaders(secretKey),
+        body: {
+          email: tempAdminEmail,
+          password: tempAdminPassword,
+          email_confirm: true,
+          user_metadata: { full_name: 'RLS Temp Admin' },
+        },
+        secrets: secretsToRedact,
+      });
+      tempAdminId = createAdminRes.data?.id ?? createAdminRes.data?.user?.id ?? null;
+      if (!createAdminRes.ok || !tempAdminId) {
+        throw new Error(
+          `Setup failed creating temporary admin (HTTP ${createAdminRes.status}${createAdminRes.detail ? `: ${createAdminRes.detail}` : ''})`,
+        );
+      }
+      createdTempAdmin = true;
+
+      const promoteAdminRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/profiles?id=eq.${tempAdminId}`,
+        {
+          method: 'PATCH',
+          headers: { ...buildKeyHeaders(secretKey), Prefer: 'return=representation' },
+          body: { role: 'admin', full_name: 'RLS Temp Admin' },
+          secrets: secretsToRedact,
+        },
+      );
+      if (!promoteAdminRes.ok || firstRow(promoteAdminRes.data)?.role !== 'admin') {
+        throw new Error(
+          `Setup failed promoting temporary admin (HTTP ${promoteAdminRes.status}${promoteAdminRes.detail ? `: ${promoteAdminRes.detail}` : ''})`,
+        );
+      }
+
+      const adminLoginRes = await loginWithPassword(tempAdminEmail, tempAdminPassword);
+      adminToken = adminLoginRes.data?.access_token ?? null;
+      if (adminToken) secretsToRedact.push(adminToken);
+      if (adminLoginRes.data?.refresh_token) secretsToRedact.push(adminLoginRes.data.refresh_token);
+      if (adminLoginRes.status !== 200 || !adminToken) {
+        throw new Error(
+          `Setup failed signing in temporary admin (HTTP ${adminLoginRes.status}${adminLoginRes.detail ? `: ${adminLoginRes.detail}` : ''})`,
+        );
+      }
+      adminId = tempAdminId;
+    } else {
+      createdTempAdmin = false;
+      const cleanAdminEmail = typeof adminEmail === 'string' ? adminEmail.trim().toLowerCase() : '';
+      const hasAdminPassword = typeof adminPassword === 'string' && adminPassword.length > 0;
+      if (cleanAdminEmail && hasAdminPassword) {
+        const adminLoginRes = await loginWithPassword(cleanAdminEmail, adminPassword);
+        adminToken = adminLoginRes.data?.access_token ?? null;
+        if (adminToken) secretsToRedact.push(adminToken);
+        if (adminLoginRes.data?.refresh_token) secretsToRedact.push(adminLoginRes.data.refresh_token);
+        if (adminLoginRes.status !== 200 || !adminToken) {
+          throw new Error(
+            `Setup failed signing in with ADMIN_EMAIL/ADMIN_PASSWORD (HTTP ${adminLoginRes.status}${adminLoginRes.detail ? `: ${adminLoginRes.detail}` : ''})`,
+          );
+        }
+        adminId = adminLoginRes.data?.user?.id ?? adminCheckRes.data[0]?.id ?? null;
+      } else {
+        adminToken = null;
+      }
+    }
+
+    // Setup 2: Create Member A and Member B and log both in
+    const createMemberARes = await apiRequest(fetchImpl, baseUrl, '/auth/v1/admin/users', {
+      method: 'POST',
+      headers: buildKeyHeaders(secretKey),
+      body: {
+        email: memberAEmail,
+        password: memberAPassword,
+        email_confirm: true,
+        user_metadata: { full_name: `RLS Member A ${hex}` },
+      },
+      secrets: secretsToRedact,
+    });
+    memberAId = createMemberARes.data?.id ?? createMemberARes.data?.user?.id ?? null;
+    if (!createMemberARes.ok || !memberAId) {
+      throw new Error(
+        `Setup failed creating Member A (HTTP ${createMemberARes.status}${createMemberARes.detail ? `: ${createMemberARes.detail}` : ''})`,
+      );
+    }
+
+    const createMemberBRes = await apiRequest(fetchImpl, baseUrl, '/auth/v1/admin/users', {
+      method: 'POST',
+      headers: buildKeyHeaders(secretKey),
+      body: {
+        email: memberBEmail,
+        password: memberBPassword,
+        email_confirm: true,
+        user_metadata: { full_name: `RLS Member B ${hex}` },
+      },
+      secrets: secretsToRedact,
+    });
+    memberBId = createMemberBRes.data?.id ?? createMemberBRes.data?.user?.id ?? null;
+    if (!createMemberBRes.ok || !memberBId) {
+      throw new Error(
+        `Setup failed creating Member B (HTTP ${createMemberBRes.status}${createMemberBRes.detail ? `: ${createMemberBRes.detail}` : ''})`,
+      );
+    }
+
+    const [loginARes, loginBRes] = await Promise.all([
+      loginWithPassword(memberAEmail, memberAPassword),
+      loginWithPassword(memberBEmail, memberBPassword),
+    ]);
+    accessTokenA = loginARes.data?.access_token ?? null;
+    accessTokenB = loginBRes.data?.access_token ?? null;
+    if (accessTokenA) secretsToRedact.push(accessTokenA);
+    if (accessTokenB) secretsToRedact.push(accessTokenB);
+    if (loginARes.data?.refresh_token) secretsToRedact.push(loginARes.data.refresh_token);
+    if (loginBRes.data?.refresh_token) secretsToRedact.push(loginBRes.data.refresh_token);
+
+    if (loginARes.status !== 200 || !accessTokenA || loginBRes.status !== 200 || !accessTokenB) {
+      throw new Error(
+        `Setup failed signing in test members (A=${loginARes.status}, B=${loginBRes.status})`,
+      );
+    }
+
+    // Setup 3: Create 1 payable Event, assign ONLY Member A, create 1 required document requirement
+    const seedHeaders = {
+      ...(adminToken ? buildKeyHeaders(publicKey, adminToken) : buildKeyHeaders(secretKey)),
+      Prefer: 'return=representation',
+    };
+
+    const createEventRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/events', {
+      method: 'POST',
+      headers: seedHeaders,
+      body: {
+        title: `RLS Verification Event ${hex}`,
+        description: 'Automated RLS isolation verification event',
+        deadline: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        payment_enabled: true,
+        payment_method: 'iban',
+        payment_amount_cents: 1500,
+        payment_currency: 'EUR',
+        payment_iban_holder: 'Group Admin',
+        payment_iban: 'DE89370400440532013000',
+        ...(adminId ? { created_by: adminId } : {}),
+      },
+      secrets: secretsToRedact,
+    });
+    eventId = firstRow(createEventRes.data)?.id ?? null;
+    if (!createEventRes.ok || !eventId) {
+      throw new Error(
+        `Setup failed creating test event (HTTP ${createEventRes.status}${createEventRes.detail ? `: ${createEventRes.detail}` : ''})`,
+      );
+    }
+
+    const assignRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/event_members', {
+      method: 'POST',
+      headers: seedHeaders,
+      body: { event_id: eventId, member_id: memberAId },
+      secrets: secretsToRedact,
+    });
+    if (!assignRes.ok) {
+      throw new Error(
+        `Setup failed assigning Member A to event (HTTP ${assignRes.status}${assignRes.detail ? `: ${assignRes.detail}` : ''})`,
+      );
+    }
+
+    const reqRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/document_requirements', {
+      method: 'POST',
+      headers: seedHeaders,
+      body: {
+        event_id: eventId,
+        name: `Passport Copy ${hex}`,
+        is_required: true,
+        sort_order: 0,
+      },
+      secrets: secretsToRedact,
+    });
+    reqId = firstRow(reqRes.data)?.id ?? null;
+    if (!reqRes.ok || !reqId) {
+      throw new Error(
+        `Setup failed creating document requirement (HTTP ${reqRes.status}${reqRes.detail ? `: ${reqRes.detail}` : ''})`,
+      );
+    }
+
+    // 1. anon blocked from reading all 6 tables
+    {
+      const tables = [
+        'profiles',
+        'events',
+        'event_members',
+        'document_requirements',
+        'document_uploads',
+        'payments',
+      ];
+      const tableResults = await Promise.all(
+        tables.map(async (table) => {
+          const res = await apiRequest(fetchImpl, baseUrl, `/rest/v1/${table}?select=*&limit=5`, {
+            method: 'GET',
+            headers: buildKeyHeaders(publicKey),
+            secrets: secretsToRedact,
+          });
+          return { table, res, blocked: isBlockedRead(res) };
+        }),
+      );
+      const leaked = tableResults.filter((item) => !item.blocked);
+      const ok1 = leaked.length === 0;
+      const summary = tableResults.map((item) => `${item.table}:${item.res.status}`).join(', ');
+      record(
+        1,
+        'anon blocked from reading all 6 tables',
+        ok1,
+        ok1
+          ? `Blocked (${summary})`
+          : `Unblocked/unexpected on: ${leaked.map((l) => `${l.table}=${l.res.status}`).join(', ')}`,
+      );
+    }
+
+    // 2. Member A reads own profile, assigned event, requirement, and auto-seeded to_pay payment
+    {
+      const headersA = buildKeyHeaders(publicKey, accessTokenA);
+      const [profRes, evRes, drRes, payRes] = await Promise.all([
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/profiles?id=eq.${memberAId}&select=id,email,role,is_active`,
+          { method: 'GET', headers: headersA, secrets: secretsToRedact },
+        ),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/events?id=eq.${eventId}&select=id,payment_enabled,payment_method,payment_amount_cents,payment_currency`,
+          { method: 'GET', headers: headersA, secrets: secretsToRedact },
+        ),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/document_requirements?event_id=eq.${eventId}&id=eq.${reqId}&select=id,event_id,is_required`,
+          { method: 'GET', headers: headersA, secrets: secretsToRedact },
+        ),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/payments?event_id=eq.${eventId}&member_id=eq.${memberAId}&select=id,event_id,member_id,method,amount_cents,currency,status`,
+          { method: 'GET', headers: headersA, secrets: secretsToRedact },
+        ),
+      ]);
+
+      const profRow = Array.isArray(profRes.data) && profRes.data.length === 1 ? profRes.data[0] : null;
+      const evRow = Array.isArray(evRes.data) && evRes.data.length === 1 ? evRes.data[0] : null;
+      const drRow = Array.isArray(drRes.data) && drRes.data.length === 1 ? drRes.data[0] : null;
+      const payRow = Array.isArray(payRes.data) && payRes.data.length === 1 ? payRes.data[0] : null;
+      paymentId = payRow?.id ?? null;
+
+      const ok2 =
+        profRes.status === 200 &&
+        profRow?.id === memberAId &&
+        profRow?.role === 'member' &&
+        profRow?.is_active === true &&
+        evRes.status === 200 &&
+        evRow?.id === eventId &&
+        evRow?.payment_enabled === true &&
+        drRes.status === 200 &&
+        drRow?.id === reqId &&
+        drRow?.is_required === true &&
+        payRes.status === 200 &&
+        Boolean(paymentId) &&
+        payRow?.status === 'to_pay' &&
+        payRow?.method === 'iban' &&
+        payRow?.amount_cents === 1500 &&
+        payRow?.currency === 'EUR';
+
+      record(
+        2,
+        'Member A reads own profile, assigned event, requirement, and to_pay payment',
+        ok2,
+        ok2
+          ? 'All 4 resources readable; payment status=to_pay (1500 EUR iban)'
+          : `prof=${profRes.status}/${profRes.data?.length ?? 'err'}, ev=${evRes.status}/${evRes.data?.length ?? 'err'}, req=${drRes.status}/${drRes.data?.length ?? 'err'}, pay=${payRes.status}/${payRes.data?.length ?? 'err'}(${payRow?.status ?? 'none'})`,
+      );
+    }
+
+    // 3. Member B sees 0 rows for Member A's profile, event, requirement, and payment
+    {
+      const headersB = buildKeyHeaders(publicKey, accessTokenB);
+      const [profRes, evRes, drRes, payRes] = await Promise.all([
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/profiles?id=eq.${memberAId}&select=id`, {
+          method: 'GET',
+          headers: headersB,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/events?id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersB,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/document_requirements?event_id=eq.${eventId}&select=id`,
+          { method: 'GET', headers: headersB, secrets: secretsToRedact },
+        ),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/payments?event_id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersB,
+          secrets: secretsToRedact,
+        }),
+      ]);
+
+      const isZeroRows = (r) => r.status === 200 && Array.isArray(r.data) && r.data.length === 0;
+      const ok3 = isZeroRows(profRes) && isZeroRows(evRes) && isZeroRows(drRes) && isZeroRows(payRes);
+      record(
+        3,
+        'Member B sees 0 rows for Member A profile, event, requirement, and payment',
+        ok3,
+        ok3
+          ? '0 rows across all 4 tables'
+          : `profiles=${profRes.status}/${profRes.data?.length}, events=${evRes.status}/${evRes.data?.length}, reqs=${drRes.status}/${drRes.data?.length}, payments=${payRes.status}/${payRes.data?.length}`,
+      );
+    }
+
+    // 4. Member A CANNOT self-promote and CANNOT create events
+    {
+      const headersA = buildKeyHeaders(publicKey, accessTokenA);
+      const promoteAttempt = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/profiles?id=eq.${memberAId}`,
+        {
+          method: 'PATCH',
+          headers: { ...headersA, Prefer: 'return=representation' },
+          body: { role: 'admin' },
+          secrets: secretsToRedact,
+        },
+      );
+      const createEventAttempt = await apiRequest(fetchImpl, baseUrl, '/rest/v1/events', {
+        method: 'POST',
+        headers: { ...headersA, Prefer: 'return=representation' },
+        body: {
+          title: `Unauthorized Member Event ${hex}`,
+          description: '',
+          deadline: new Date(Date.now() + 86400000).toISOString(),
+          payment_enabled: false,
+        },
+        secrets: secretsToRedact,
+      });
+      const unexpectedEventId = firstRow(createEventAttempt.data)?.id ?? null;
+      if (unexpectedEventId) {
+        extraEventIds.push(unexpectedEventId);
+      }
+
+      const verifyRoleRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/profiles?id=eq.${memberAId}&select=role`,
+        {
+          method: 'GET',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        },
+      );
+      const currentRole = firstRow(verifyRoleRes.data)?.role;
+      const ok4 =
+        isBlockedMutation(promoteAttempt) &&
+        !createEventAttempt.ok &&
+        verifyRoleRes.ok &&
+        currentRole === 'member';
+
+      record(
+        4,
+        'Member A cannot self-promote or create events',
+        ok4,
+        ok4
+          ? `Self-promote HTTP ${promoteAttempt.status}; create event HTTP ${createEventAttempt.status}; role remains member`
+          : `promote=${promoteAttempt.status}, createEvent=${createEventAttempt.status}, role=${currentRole}`,
+      );
+    }
+
+    // 5. Member A uploads valid PDF, inserts document_uploads row, and creates signed URL
+    {
+      const fileUuid = randomUUID().toLowerCase();
+      const candidatePath = `${eventId}/${memberAId}/${reqId}/${fileUuid}.pdf`;
+      const uploadRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/event-documents/${candidatePath}`,
+        {
+          method: 'POST',
+          headers: {
+            ...buildKeyHeaders(publicKey, accessTokenA),
+            'Content-Type': 'application/pdf',
+          },
+          body: SAMPLE_PDF_BYTES,
+          secrets: secretsToRedact,
+        },
+      );
+
+      if (!uploadRes.ok) {
+        record(
+          5,
+          'Member A uploads PDF, inserts document_uploads, and creates signed URL',
+          false,
+          `Storage upload failed HTTP ${uploadRes.status}${uploadRes.detail ? `: ${uploadRes.detail}` : ''}`,
+        );
+      } else {
+        uploadedFilePath = candidatePath;
+        uploadedPaths.push(candidatePath);
+
+        const insertUploadRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/document_uploads', {
+          method: 'POST',
+          headers: { ...buildKeyHeaders(publicKey, accessTokenA), Prefer: 'return=representation' },
+          body: {
+            requirement_id: reqId,
+            event_id: eventId,
+            member_id: memberAId,
+            file_path: uploadedFilePath,
+            file_name: 'rls-test.pdf',
+            mime_type: 'application/pdf',
+            file_size_bytes: SAMPLE_PDF_BYTES.byteLength,
+            status: 'uploaded',
+          },
+          secrets: secretsToRedact,
+        });
+        const insertedRow = firstRow(insertUploadRes.data);
+        uploadId = insertedRow?.id ?? null;
+
+        const signRes = await apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/storage/v1/object/sign/event-documents/${uploadedFilePath}`,
+          {
+            method: 'POST',
+            headers: buildKeyHeaders(publicKey, accessTokenA),
+            body: { expiresIn: 60 },
+            secrets: secretsToRedact,
+          },
+        );
+        const signedUrl = extractSignedUrl(signRes.data);
+
+        const ok5 =
+          uploadRes.ok &&
+          insertUploadRes.ok &&
+          Boolean(uploadId) &&
+          insertedRow?.status === 'uploaded' &&
+          signRes.ok &&
+          signedUrl.length > 0;
+
+        record(
+          5,
+          'Member A uploads PDF, inserts document_uploads, and creates signed URL',
+          ok5,
+          ok5
+            ? `Upload HTTP ${uploadRes.status}; DB row status=uploaded; signed URL issued`
+            : `upload=${uploadRes.status}, db=${insertUploadRes.status}, sign=${signRes.status}, hasUrl=${signedUrl.length > 0}`,
+        );
+      }
+    }
+
+    // 6. Member B CANNOT sign, download, or upload into Member A's Storage path
+    if (!uploadedFilePath) {
+      record(
+        6,
+        'Member B cannot sign, download, or upload into Member A Storage path',
+        false,
+        'Skipped (no uploaded file from Check 5)',
+        true,
+      );
+    } else {
+      const headersB = buildKeyHeaders(publicKey, accessTokenB);
+      const bSignRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/sign/event-documents/${uploadedFilePath}`,
+        {
+          method: 'POST',
+          headers: headersB,
+          body: { expiresIn: 60 },
+          secrets: secretsToRedact,
+        },
+      );
+      const bDownloadRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/authenticated/event-documents/${uploadedFilePath}`,
+        {
+          method: 'GET',
+          headers: headersB,
+          secrets: secretsToRedact,
+        },
+      );
+      const spoofPath = `${eventId}/${memberAId}/${reqId}/${randomUUID().toLowerCase()}.pdf`;
+      const bUploadRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/event-documents/${spoofPath}`,
+        {
+          method: 'POST',
+          headers: {
+            ...headersB,
+            'Content-Type': 'application/pdf',
+          },
+          body: SAMPLE_PDF_BYTES,
+          secrets: secretsToRedact,
+        },
+      );
+      if (bUploadRes.ok) {
+        uploadedPaths.push(spoofPath);
+      }
+
+      const ok6 = !bSignRes.ok && !bDownloadRes.ok && !bUploadRes.ok;
+      record(
+        6,
+        'Member B cannot sign, download, or upload into Member A Storage path',
+        ok6,
+        ok6
+          ? `Rejected sign=${bSignRes.status}, download=${bDownloadRes.status}, spoofUpload=${bUploadRes.status}`
+          : `sign=${bSignRes.status}, download=${bDownloadRes.status}, spoofUpload=${bUploadRes.status}`,
+      );
+    }
+
+    // 7. Storage rejects disallowed MIME type (text/html) uploaded by Member A
+    {
+      const badMimePath = `${eventId}/${memberAId}/${reqId}/${randomUUID().toLowerCase()}.pdf`;
+      const badMimeRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/event-documents/${badMimePath}`,
+        {
+          method: 'POST',
+          headers: {
+            ...buildKeyHeaders(publicKey, accessTokenA),
+            'Content-Type': 'text/html',
+          },
+          body: SAMPLE_HTML_BYTES,
+          secrets: secretsToRedact,
+        },
+      );
+      if (badMimeRes.ok) {
+        uploadedPaths.push(badMimePath);
+      }
+      const ok7 = !badMimeRes.ok;
+      record(
+        7,
+        'Storage rejects disallowed MIME type (text/html)',
+        ok7,
+        ok7
+          ? `Rejected text/html upload with HTTP ${badMimeRes.status}`
+          : `Expected rejection for text/html, got HTTP ${badMimeRes.status}`,
+      );
+    }
+
+    // 8. Member A CANNOT self-approve own document_uploads or set review_note
+    if (!uploadId) {
+      record(
+        8,
+        'Member A cannot self-approve document_uploads or set review_note',
+        false,
+        'Skipped (no document_uploads row from Check 5)',
+        true,
+      );
+    } else {
+      const headersA = { ...buildKeyHeaders(publicKey, accessTokenA), Prefer: 'return=representation' };
+      const selfApproveRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}`,
+        {
+          method: 'PATCH',
+          headers: headersA,
+          body: { status: 'approved' },
+          secrets: secretsToRedact,
+        },
+      );
+      const setNoteRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}`,
+        {
+          method: 'PATCH',
+          headers: headersA,
+          body: { review_note: 'Self approved' },
+          secrets: secretsToRedact,
+        },
+      );
+      const checkUploadRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}&select=status,review_note,reviewed_by,reviewed_at`,
+        {
+          method: 'GET',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        },
+      );
+      const uploadRow = firstRow(checkUploadRes.data);
+      const unchanged =
+        checkUploadRes.ok &&
+        uploadRow?.status === 'uploaded' &&
+        uploadRow?.review_note === null &&
+        uploadRow?.reviewed_by === null &&
+        uploadRow?.reviewed_at === null;
+      const ok8 = isBlockedMutation(selfApproveRes) && isBlockedMutation(setNoteRes) && unchanged;
+      record(
+        8,
+        'Member A cannot self-approve document_uploads or set review_note',
+        ok8,
+        ok8
+          ? `Rejected status='approved' (HTTP ${selfApproveRes.status}) & review_note (HTTP ${setNoteRes.status})`
+          : `approve=${selfApproveRes.status}, note=${setNoteRes.status}, dbStatus=${uploadRow?.status}`,
+      );
+    }
+
+    // 9. Member A CANNOT mark payment 'paid', and CAN mark IBAN payment 'pending'
+    if (!paymentId) {
+      const fallbackPayRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/payments?event_id=eq.${eventId}&member_id=eq.${memberAId}&select=id`,
+        { method: 'GET', headers: buildKeyHeaders(secretKey), secrets: secretsToRedact },
+      );
+      paymentId = firstRow(fallbackPayRes.data)?.id ?? null;
+    }
+
+    if (!paymentId) {
+      record(
+        9,
+        'Member A cannot mark payment paid, and can mark IBAN payment pending',
+        false,
+        'Skipped (no payment row found)',
+        true,
+      );
+    } else {
+      const headersA = { ...buildKeyHeaders(publicKey, accessTokenA), Prefer: 'return=representation' };
+      const markPaidRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/payments?id=eq.${paymentId}`,
+        {
+          method: 'PATCH',
+          headers: headersA,
+          body: { status: 'paid' },
+          secrets: secretsToRedact,
+        },
+      );
+      const markPendingRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/payments?id=eq.${paymentId}`,
+        {
+          method: 'PATCH',
+          headers: headersA,
+          body: { status: 'pending' },
+          secrets: secretsToRedact,
+        },
+      );
+      const pendingRow = firstRow(markPendingRes.data);
+      const ok9 =
+        isBlockedMutation(markPaidRes) &&
+        markPendingRes.ok &&
+        pendingRow?.status === 'pending' &&
+        Boolean(pendingRow?.member_marked_pending_at) &&
+        pendingRow?.marked_by === null &&
+        pendingRow?.marked_at === null;
+
+      record(
+        9,
+        'Member A cannot mark payment paid, and can mark IBAN payment pending',
+        ok9,
+        ok9
+          ? `markPaid rejected (HTTP ${markPaidRes.status}); markPending HTTP ${markPendingRes.status} stamped member_marked_pending_at`
+          : `markPaid=${markPaidRes.status}, markPending=${markPendingRes.status}, status=${pendingRow?.status}`,
+      );
+    }
+
+    // 10a. Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid (or skips cleanly if adminToken is null)
+    let uploadIsApproved = false;
+    if (!uploadId || !paymentId || !uploadedFilePath) {
+      if (!adminToken) {
+        record(
+          '10a',
+          'Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid',
+          true,
+          'SKIPPED admin-JWT read/write (existing admin present; pass ADMIN_EMAIL & ADMIN_PASSWORD)',
+          true,
+        );
+      } else {
+        record(
+          '10a',
+          'Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid',
+          false,
+          'Skipped (missing uploadId or paymentId from earlier checks)',
+          true,
+        );
+      }
+    } else if (adminToken) {
+      const headersAdmin = buildKeyHeaders(publicKey, adminToken);
+      const headersAdminRep = { ...headersAdmin, Prefer: 'return=representation' };
+
+      const [readUploadRes, readPaymentRes, adminSignRes] = await Promise.all([
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/document_uploads?id=eq.${uploadId}&select=id,status,file_path`,
+          { method: 'GET', headers: headersAdmin, secrets: secretsToRedact },
+        ),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/payments?id=eq.${paymentId}&select=id,status`,
+          { method: 'GET', headers: headersAdmin, secrets: secretsToRedact },
+        ),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/storage/v1/object/sign/event-documents/${uploadedFilePath}`,
+          {
+            method: 'POST',
+            headers: headersAdmin,
+            body: { expiresIn: 60 },
+            secrets: secretsToRedact,
+          },
+        ),
+      ]);
+
+      const approveUploadRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}`,
+        {
+          method: 'PATCH',
+          headers: headersAdminRep,
+          body: { status: 'approved', review_note: 'Approved by RLS Admin' },
+          secrets: secretsToRedact,
+        },
+      );
+      const markPaidAdminRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/payments?id=eq.${paymentId}`,
+        {
+          method: 'PATCH',
+          headers: headersAdminRep,
+          body: { status: 'paid' },
+          secrets: secretsToRedact,
+        },
+      );
+
+      const approvedRow = firstRow(approveUploadRes.data);
+      const paidRow = firstRow(markPaidAdminRes.data);
+      uploadIsApproved = approvedRow?.status === 'approved';
+
+      const markedByMatches = adminId
+        ? String(paidRow?.marked_by || '').toLowerCase() === String(adminId).toLowerCase()
+        : Boolean(paidRow?.marked_by);
+      const ok10a =
+        readUploadRes.status === 200 &&
+        firstRow(readUploadRes.data)?.id === uploadId &&
+        readPaymentRes.status === 200 &&
+        firstRow(readPaymentRes.data)?.id === paymentId &&
+        adminSignRes.ok &&
+        extractSignedUrl(adminSignRes.data).length > 0 &&
+        approveUploadRes.ok &&
+        uploadIsApproved &&
+        Boolean(approvedRow?.reviewed_by) &&
+        Boolean(approvedRow?.reviewed_at) &&
+        markPaidAdminRes.ok &&
+        paidRow?.status === 'paid' &&
+        markedByMatches &&
+        Boolean(paidRow?.marked_at);
+
+      record(
+        '10a',
+        'Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid',
+        ok10a,
+        ok10a
+          ? 'Admin read upload/payment, signed URL, approved upload, and stamped paid marked_by & marked_at'
+          : `readUp=${readUploadRes.status}, readPay=${readPaymentRes.status}, sign=${adminSignRes.status}, approve=${approveUploadRes.status}(${approvedRow?.status}), pay=${markPaidAdminRes.status}(${paidRow?.status}, marked_by=${Boolean(paidRow?.marked_by)}, marked_at=${Boolean(paidRow?.marked_at)})`,
+      );
+    } else {
+      record(
+        '10a',
+        'Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid',
+        true,
+        'SKIPPED admin-JWT read/write (existing admin present; pass ADMIN_EMAIL & ADMIN_PASSWORD)',
+        true,
+      );
+
+      const secretRepHeaders = { ...buildKeyHeaders(secretKey), Prefer: 'return=representation' };
+      const [seedApproveRes, seedPaidRes] = await Promise.all([
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/document_uploads?id=eq.${uploadId}`, {
+          method: 'PATCH',
+          headers: secretRepHeaders,
+          body: { status: 'approved', review_note: 'Approved via secretKey for lock check' },
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/payments?id=eq.${paymentId}`, {
+          method: 'PATCH',
+          headers: secretRepHeaders,
+          body: { status: 'paid' },
+          secrets: secretsToRedact,
+        }),
+      ]);
+      uploadIsApproved =
+        seedApproveRes.ok &&
+        firstRow(seedApproveRes.data)?.status === 'approved' &&
+        seedPaidRes.ok &&
+        firstRow(seedPaidRes.data)?.status === 'paid';
+    }
+
+    // 10b. Approved-upload lock: Member A CANNOT overwrite approved upload (DB + Storage)
+    if (!uploadId || !uploadedFilePath || !uploadIsApproved) {
+      record(
+        '10b',
+        'Approved-upload lock blocks Member A overwrite (DB + Storage)',
+        false,
+        'Skipped/failed (upload could not be approved for lock verification)',
+        true,
+      );
+    } else {
+      const replacementPath = `${eventId}/${memberAId}/${reqId}/${randomUUID().toLowerCase()}.pdf`;
+      const headersA = buildKeyHeaders(publicKey, accessTokenA);
+
+      const patchApprovedRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}`,
+        {
+          method: 'PATCH',
+          headers: { ...headersA, Prefer: 'return=representation' },
+          body: {
+            file_path: replacementPath,
+            file_name: 'overwrite.pdf',
+            status: 'uploaded',
+            review_note: null,
+            reviewed_by: null,
+            reviewed_at: null,
+          },
+          secrets: secretsToRedact,
+        },
+      );
+      const postNewStorageRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/event-documents/${replacementPath}`,
+        {
+          method: 'POST',
+          headers: { ...headersA, 'Content-Type': 'application/pdf' },
+          body: SAMPLE_PDF_BYTES,
+          secrets: secretsToRedact,
+        },
+      );
+      if (postNewStorageRes.ok) {
+        uploadedPaths.push(replacementPath);
+      }
+
+      const putExistingStorageRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/storage/v1/object/event-documents/${uploadedFilePath}`,
+        {
+          method: 'PUT',
+          headers: { ...headersA, 'Content-Type': 'application/pdf' },
+          body: SAMPLE_PDF_BYTES,
+          secrets: secretsToRedact,
+        },
+      );
+
+      const verifyLockedRes = await apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/document_uploads?id=eq.${uploadId}&select=status,file_path`,
+        {
+          method: 'GET',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        },
+      );
+      const lockedRow = firstRow(verifyLockedRes.data);
+      const dbUnchanged =
+        verifyLockedRes.ok &&
+        lockedRow?.status === 'approved' &&
+        lockedRow?.file_path === uploadedFilePath;
+
+      const ok10b =
+        isBlockedMutation(patchApprovedRes) &&
+        dbUnchanged &&
+        !postNewStorageRes.ok &&
+        !putExistingStorageRes.ok;
+
+      record(
+        '10b',
+        'Approved-upload lock blocks Member A overwrite (DB + Storage)',
+        ok10b,
+        ok10b
+          ? `Blocked DB PATCH (HTTP ${patchApprovedRes.status}), Storage POST (HTTP ${postNewStorageRes.status}), Storage PUT (HTTP ${putExistingStorageRes.status})`
+          : `dbPatch=${patchApprovedRes.status}, dbUnchanged=${dbUnchanged}, storagePost=${postNewStorageRes.status}, storagePut=${putExistingStorageRes.status}`,
+      );
+    }
+
+    // Probe Check 12 while Member A is still active/unbanned so auth.getUser() does not fail before role check (403)
+    const check12Result = await runEdgeFunctionCheck(accessTokenA);
+
+    // 11. Deactivated Member A is immediately blocked from reading own rows with unexpired accessTokenA
+    {
+      const [deactProfileRes, banRes] = await Promise.all([
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/profiles?id=eq.${memberAId}`, {
+          method: 'PATCH',
+          headers: { ...buildKeyHeaders(secretKey), Prefer: 'return=representation' },
+          body: { is_active: false, archived_at: new Date().toISOString() },
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/auth/v1/admin/users/${memberAId}`, {
+          method: 'PUT',
+          headers: buildKeyHeaders(secretKey),
+          body: { ban_duration: '876600h' },
+          secrets: secretsToRedact,
+        }),
+      ]);
+
+      const deactivatedRow = firstRow(deactProfileRes.data);
+      if (!deactProfileRes.ok || deactivatedRow?.is_active !== false || !banRes.ok) {
+        record(
+          11,
+          'Deactivated Member A immediately blocked while using unexpired accessTokenA',
+          false,
+          `Failed to deactivate/ban Member A (profile=${deactProfileRes.status}, ban=${banRes.status})`,
+        );
+      } else {
+        const headersA = buildKeyHeaders(publicKey, accessTokenA);
+        const [evRes, upRes, payRes, profRes] = await Promise.all([
+          apiRequest(fetchImpl, baseUrl, `/rest/v1/events?id=eq.${eventId}&select=id`, {
+            method: 'GET',
+            headers: headersA,
+            secrets: secretsToRedact,
+          }),
+          apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/document_uploads?event_id=eq.${eventId}&select=id`,
+            { method: 'GET', headers: headersA, secrets: secretsToRedact },
+          ),
+          apiRequest(fetchImpl, baseUrl, `/rest/v1/payments?event_id=eq.${eventId}&select=id`, {
+            method: 'GET',
+            headers: headersA,
+            secrets: secretsToRedact,
+          }),
+          apiRequest(fetchImpl, baseUrl, `/rest/v1/profiles?id=eq.${memberAId}&select=id`, {
+            method: 'GET',
+            headers: headersA,
+            secrets: secretsToRedact,
+          }),
+        ]);
+
+        const ok11 =
+          isBlockedRead(evRes) &&
+          isBlockedRead(upRes) &&
+          isBlockedRead(payRes) &&
+          isBlockedRead(profRes);
+
+        record(
+          11,
+          'Deactivated Member A immediately blocked while using unexpired accessTokenA',
+          ok11,
+          ok11
+            ? `Blocked all 4 tables (events=${evRes.status}, uploads=${upRes.status}, payments=${payRes.status}, profiles=${profRes.status})`
+            : `events=${evRes.status}/${evRes.data?.length}, uploads=${upRes.status}/${upRes.data?.length}, payments=${payRes.status}/${payRes.data?.length}, profiles=${profRes.status}/${profRes.data?.length}`,
+        );
+      }
+    }
+
+    // 12. Edge Function admin-members check
+    record(
+      12,
+      'Edge Function admin-members rejects Member A (HTTP 403)',
+      check12Result.ok,
+      check12Result.detail,
+      check12Result.skipped,
+    );
+  } finally {
+    // Cleanup in reverse dependency order (best-effort)
+    for (const objectPath of uploadedPaths) {
+      try {
+        await apiRequest(fetchImpl, baseUrl, `/storage/v1/object/event-documents/${objectPath}`, {
+          method: 'DELETE',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        });
+      } catch {
+        // Best-effort Storage object cleanup
+      }
+    }
+
+    const eventsToDelete = [...new Set([...(eventId ? [eventId] : []), ...extraEventIds])];
+    for (const evId of eventsToDelete) {
+      try {
+        await apiRequest(fetchImpl, baseUrl, `/rest/v1/events?id=eq.${evId}`, {
+          method: 'DELETE',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        });
+      } catch {
+        // Best-effort event cleanup (cascades event_members, requirements, uploads, payments)
+      }
+    }
+
+    const membersToDelete = [memberAId, memberBId, ...extraUserIds].filter(Boolean);
+    for (const uid of membersToDelete) {
+      try {
+        await apiRequest(fetchImpl, baseUrl, `/auth/v1/admin/users/${uid}`, {
+          method: 'DELETE',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        });
+      } catch {
+        // Best-effort member cleanup
+      }
+    }
+
+    if (createdTempAdmin && tempAdminId) {
+      try {
+        await apiRequest(fetchImpl, baseUrl, `/auth/v1/admin/users/${tempAdminId}`, {
+          method: 'DELETE',
+          headers: buildKeyHeaders(secretKey),
+          secrets: secretsToRedact,
+        });
+      } catch {
+        // Best-effort temporary admin cleanup
+      }
+    }
+  }
+
+  const passed =
+    results.length > 0 &&
+    results.every((r) => (r.skipped ? r.ok !== false : r.ok === true));
+  printSummary(results, passed, logger);
+  return { passed, results };
+}
+
+async function main() {
+  const supabaseUrl = process.env.SUPABASE_URL?.trim();
+  const publicKey = (process.env.SUPABASE_PUBLIC_KEY || process.env.SUPABASE_ANON_KEY)?.trim();
+  const secretKey = (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)?.trim();
+  const adminEmail = process.env.ADMIN_EMAIL || '';
+  const adminPassword = process.env.ADMIN_PASSWORD || '';
+
+  const missing = [];
+  if (!supabaseUrl) missing.push('SUPABASE_URL');
+  if (!publicKey) missing.push('SUPABASE_PUBLIC_KEY (or SUPABASE_ANON_KEY)');
+  if (!secretKey) missing.push('SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY)');
+
+  if (missing.length > 0) {
+    console.error(`Missing required environment variables: ${missing.join(', ')}`);
+    console.error(
+      'Usage:\n  SUPABASE_URL="https://<ref>.supabase.co" \\\n  SUPABASE_PUBLIC_KEY="<publishable-or-anon-key>" \\\n  SUPABASE_SECRET_KEY="<secret-or-service-role-key>" \\\n  [ADMIN_EMAIL="<admin-email>" ADMIN_PASSWORD="<admin-password>"] \\\n  node scripts/verify-rls.mjs',
+    );
+    process.exitCode = 2;
+    return;
+  }
+
+  try {
+    const { passed } = await runRlsVerificationSuite({
+      supabaseUrl,
+      publicKey,
+      secretKey,
+      adminEmail,
+      adminPassword,
+    });
+    process.exitCode = passed ? 0 : 1;
+  } catch (err) {
+    const secrets = [publicKey, secretKey, adminPassword].filter(Boolean);
+    console.error(
+      'RLS verification aborted with error:',
+      sanitizeMessage(err?.message || String(err), secrets),
+    );
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main();
+}
