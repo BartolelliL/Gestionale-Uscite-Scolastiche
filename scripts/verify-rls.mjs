@@ -104,7 +104,7 @@ function printSummary(results, passed, logger) {
 }
 
 /**
- * Runs the 12-check live RLS, Storage, and Edge Function isolation verification suite
+ * Runs the 17-check live RLS, Storage, Email Table & Edge Function isolation verification suite
  * against a Supabase project (or mock server) and always removes all disposable state.
  */
 export async function runRlsVerificationSuite({
@@ -206,6 +206,150 @@ export async function runRlsVerificationSuite({
       skipped: false,
       detail: `Expected HTTP 403 (or 404 if undeployed), got HTTP ${edgeRes.status}${edgeRes.detail ? `: ${edgeRes.detail}` : ''}`,
     };
+  };
+
+  const runEmailSecurityChecks = async (tokenA) => {
+    const anonHeaders = buildKeyHeaders(publicKey);
+    const headersA = buildKeyHeaders(publicKey, tokenA);
+
+    const [
+      anonEmailsRes,
+      anonLogsRes,
+      healthPingRes,
+      memberReadEmailsRes,
+      memberReadLogsRes,
+      memberInsertEmailRes,
+      memberPatchEmailRes,
+      memberInsertLogRes,
+      memberFnRes,
+      badCronSecretRes,
+    ] = await Promise.all([
+      apiRequest(fetchImpl, baseUrl, '/rest/v1/event_emails?select=id&limit=5', {
+        method: 'GET',
+        headers: anonHeaders,
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, '/rest/v1/event_email_logs?select=id&limit=5', {
+        method: 'GET',
+        headers: anonHeaders,
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, '/rest/v1/rpc/health_ping', {
+        method: 'POST',
+        headers: anonHeaders,
+        body: {},
+        secrets: secretsToRedact,
+      }),
+      apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/event_emails?event_id=eq.${eventId}&select=id,subject`,
+        {
+          method: 'GET',
+          headers: headersA,
+          secrets: secretsToRedact,
+        },
+      ),
+      apiRequest(
+        fetchImpl,
+        baseUrl,
+        `/rest/v1/event_email_logs?event_id=eq.${eventId}&select=id,recipient_email`,
+        {
+          method: 'GET',
+          headers: headersA,
+          secrets: secretsToRedact,
+        },
+      ),
+      apiRequest(fetchImpl, baseUrl, '/rest/v1/event_emails', {
+        method: 'POST',
+        headers: { ...headersA, Prefer: 'return=representation' },
+        body: {
+          event_id: eventId,
+          email_type: 'creation',
+          enabled: true,
+          send_at: new Date().toISOString(),
+          subject: 'Member spoof',
+          body_text: 'Member spoof body',
+        },
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, `/rest/v1/event_emails?event_id=eq.${eventId}`, {
+        method: 'PATCH',
+        headers: { ...headersA, Prefer: 'return=representation' },
+        body: { subject: 'Member tampered subject' },
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, '/rest/v1/event_email_logs', {
+        method: 'POST',
+        headers: { ...headersA, Prefer: 'return=representation' },
+        body: {
+          event_email_id: eventId,
+          event_id: eventId,
+          member_id: memberAId,
+          email_type: 'creation',
+          recipient_email: memberAEmail,
+          status: 'sent',
+        },
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, '/functions/v1/send-event-emails', {
+        method: 'POST',
+        headers: headersA,
+        body: { action: 'process_due' },
+        secrets: secretsToRedact,
+      }),
+      apiRequest(fetchImpl, baseUrl, '/functions/v1/send-event-emails', {
+        method: 'POST',
+        headers: {
+          ...anonHeaders,
+          'x-cron-secret': `invalid-cron-secret-${hex}`,
+        },
+        body: { action: 'process_due' },
+        secrets: secretsToRedact,
+      }),
+    ]);
+
+    const okHealthPing = healthPingRes.status === 200 && healthPingRes.data === true;
+    const ok13a =
+      isBlockedRead(anonEmailsRes) &&
+      isBlockedRead(anonLogsRes) &&
+      okHealthPing &&
+      isBlockedRead(memberReadEmailsRes) &&
+      isBlockedRead(memberReadLogsRes) &&
+      isBlockedMutation(memberInsertEmailRes) &&
+      isBlockedMutation(memberPatchEmailRes) &&
+      isBlockedMutation(memberInsertLogRes);
+
+    const check13a = {
+      ok: ok13a,
+      skipped: false,
+      detail: ok13a
+        ? `anon blocked (${anonEmailsRes.status}/${anonLogsRes.status}), Member A blocked read/write (${memberReadEmailsRes.status}/${memberInsertEmailRes.status}/${memberPatchEmailRes.status}), health_ping=${String(healthPingRes.data)}`
+        : `anon=${anonEmailsRes.status}/${anonLogsRes.status}, health=${healthPingRes.status}:${String(healthPingRes.data)}, memRead=${memberReadEmailsRes.status}/${memberReadLogsRes.status}, memMut=${memberInsertEmailRes.status}/${memberPatchEmailRes.status}/${memberInsertLogRes.status}`,
+    };
+
+    let check13b;
+    if (memberFnRes.status === 404 && badCronSecretRes.status === 404) {
+      check13b = {
+        ok: true,
+        skipped: true,
+        detail: 'Edge Function send-event-emails not deployed yet (HTTP 404)',
+      };
+    } else if (memberFnRes.status === 403 && badCronSecretRes.status === 401) {
+      check13b = {
+        ok: true,
+        skipped: false,
+        detail: 'Rejected Member A with HTTP 403 and invalid cron secret with HTTP 401',
+      };
+    } else {
+      check13b = {
+        ok: false,
+        skipped: false,
+        detail: `Expected member=403 & badCron=401 (or 404 undeployed), got member=${memberFnRes.status}, badCron=${badCronSecretRes.status}`,
+      };
+    }
+
+    return { check13a, check13b };
   };
 
   try {
@@ -360,6 +504,8 @@ export async function runRlsVerificationSuite({
         title: `RLS Verification Event ${hex}`,
         description: 'Automated RLS isolation verification event',
         deadline: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        event_date: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        event_time: '18:30:00',
         payment_enabled: true,
         payment_method: 'iban',
         payment_amount_cents: 1500,
@@ -453,7 +599,7 @@ export async function runRlsVerificationSuite({
         apiRequest(
           fetchImpl,
           baseUrl,
-          `/rest/v1/events?id=eq.${eventId}&select=id,payment_enabled,payment_method,payment_amount_cents,payment_currency`,
+          `/rest/v1/events?id=eq.${eventId}&select=id,event_date,event_time,payment_enabled,payment_method,payment_amount_cents,payment_currency`,
           { method: 'GET', headers: headersA, secrets: secretsToRedact },
         ),
         apiRequest(
@@ -483,6 +629,7 @@ export async function runRlsVerificationSuite({
         profRow?.is_active === true &&
         evRes.status === 200 &&
         evRow?.id === eventId &&
+        Boolean(evRow?.event_date) &&
         evRow?.payment_enabled === true &&
         drRes.status === 200 &&
         drRow?.id === reqId &&
@@ -834,6 +981,179 @@ export async function runRlsVerificationSuite({
       );
     }
 
+    // 8b. Paper-delivered document: admin-only set, member read-only, DB+Storage overwrite blocked
+    {
+      const paperReqRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/document_requirements', {
+        method: 'POST',
+        headers: seedHeaders,
+        body: {
+          event_id: eventId,
+          name: `Paper Signed Waiver ${hex}`,
+          is_required: true,
+          sort_order: 1,
+        },
+        secrets: secretsToRedact,
+      });
+      const reqPaperId = firstRow(paperReqRes.data)?.id ?? null;
+
+      if (!paperReqRes.ok || !reqPaperId) {
+        record(
+          '8b',
+          'Paper-delivered document: admin-only set, member read-only, DB+Storage overwrite blocked',
+          false,
+          `Setup failed creating paper requirement (HTTP ${paperReqRes.status}${paperReqRes.detail ? `: ${paperReqRes.detail}` : ''})`,
+        );
+      } else {
+        const headersA = buildKeyHeaders(publicKey, accessTokenA);
+        const headersARep = { ...headersA, Prefer: 'return=representation' };
+        const headersB = buildKeyHeaders(publicKey, accessTokenB);
+
+        // Member A must NOT insert status='paper_delivered'
+        const memberInsertPaperRes = await apiRequest(
+          fetchImpl,
+          baseUrl,
+          '/rest/v1/document_uploads',
+          {
+            method: 'POST',
+            headers: headersARep,
+            body: {
+              requirement_id: reqPaperId,
+              event_id: eventId,
+              member_id: memberAId,
+              file_path: null,
+              file_name: null,
+              mime_type: null,
+              file_size_bytes: null,
+              status: 'paper_delivered',
+            },
+            secrets: secretsToRedact,
+          },
+        );
+        const memberSpoofPaperId = firstRow(memberInsertPaperRes.data)?.id ?? null;
+        if (memberSpoofPaperId) {
+          await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/document_uploads?id=eq.${memberSpoofPaperId}`,
+            { method: 'DELETE', headers: buildKeyHeaders(secretKey), secrets: secretsToRedact },
+          );
+        }
+
+        // Seed paper_delivered as Admin JWT when available, else secretKey
+        const adminSeedPaperRes = await apiRequest(
+          fetchImpl,
+          baseUrl,
+          '/rest/v1/document_uploads',
+          {
+            method: 'POST',
+            headers: seedHeaders,
+            body: {
+              requirement_id: reqPaperId,
+              event_id: eventId,
+              member_id: memberAId,
+              file_path: null,
+              file_name: null,
+              mime_type: null,
+              file_size_bytes: null,
+              status: 'paper_delivered',
+              review_note: 'Consegnato in sede',
+            },
+            secrets: secretsToRedact,
+          },
+        );
+        const paperRow = firstRow(adminSeedPaperRes.data);
+        const paperUploadId = paperRow?.id ?? null;
+
+        if (!adminSeedPaperRes.ok || !paperUploadId || paperRow?.status !== 'paper_delivered') {
+          record(
+            '8b',
+            'Paper-delivered document: admin-only set, member read-only, DB+Storage overwrite blocked',
+            false,
+            `Failed seeding paper_delivered row (HTTP ${adminSeedPaperRes.status}, memberInsert=${memberInsertPaperRes.status})`,
+          );
+        } else {
+          const [readPaperARes, readPaperBRes] = await Promise.all([
+            apiRequest(
+              fetchImpl,
+              baseUrl,
+              `/rest/v1/document_uploads?id=eq.${paperUploadId}&select=id,status,reviewed_at`,
+              { method: 'GET', headers: headersA, secrets: secretsToRedact },
+            ),
+            apiRequest(
+              fetchImpl,
+              baseUrl,
+              `/rest/v1/document_uploads?id=eq.${paperUploadId}&select=id`,
+              { method: 'GET', headers: headersB, secrets: secretsToRedact },
+            ),
+          ]);
+
+          const memberPatchPaperRes = await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/document_uploads?id=eq.${paperUploadId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { status: 'uploaded' },
+              secrets: secretsToRedact,
+            },
+          );
+          const memberDeletePaperRes = await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/document_uploads?id=eq.${paperUploadId}`,
+            {
+              method: 'DELETE',
+              headers: headersARep,
+              secrets: secretsToRedact,
+            },
+          );
+          const paperSpoofPath = `${eventId}/${memberAId}/${reqPaperId}/${randomUUID().toLowerCase()}.pdf`;
+          const memberStoragePaperRes = await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/storage/v1/object/event-documents/${paperSpoofPath}`,
+            {
+              method: 'POST',
+              headers: { ...headersA, 'Content-Type': 'application/pdf' },
+              body: SAMPLE_PDF_BYTES,
+              secrets: secretsToRedact,
+            },
+          );
+          if (memberStoragePaperRes.ok) {
+            uploadedPaths.push(paperSpoofPath);
+          }
+
+          const reviewedByOk =
+            !adminToken ||
+            !adminId ||
+            String(paperRow?.reviewed_by || '').toLowerCase() === String(adminId).toLowerCase();
+
+          const ok8b =
+            isBlockedMutation(memberInsertPaperRes) &&
+            Boolean(paperRow?.reviewed_at) &&
+            reviewedByOk &&
+            readPaperARes.status === 200 &&
+            firstRow(readPaperARes.data)?.status === 'paper_delivered' &&
+            readPaperBRes.status === 200 &&
+            Array.isArray(readPaperBRes.data) &&
+            readPaperBRes.data.length === 0 &&
+            isBlockedMutation(memberPatchPaperRes) &&
+            isBlockedMutation(memberDeletePaperRes) &&
+            !memberStoragePaperRes.ok;
+
+          record(
+            '8b',
+            'Paper-delivered document: admin-only set, member read-only, DB+Storage overwrite blocked',
+            ok8b,
+            ok8b
+              ? `memberInsert HTTP ${memberInsertPaperRes.status}, memberPatch HTTP ${memberPatchPaperRes.status}, memberDelete HTTP ${memberDeletePaperRes.status}, storagePost HTTP ${memberStoragePaperRes.status}`
+              : `memberInsert=${memberInsertPaperRes.status}, readA=${readPaperARes.status}, readB=${readPaperBRes.data?.length}, patch=${memberPatchPaperRes.status}, del=${memberDeletePaperRes.status}, storage=${memberStoragePaperRes.status}`,
+          );
+        }
+      }
+    }
+
     // 9. Member A CANNOT mark payment 'paid', and CAN mark IBAN payment 'pending'
     if (!paymentId) {
       const fallbackPayRes = await apiRequest(
@@ -894,6 +1214,110 @@ export async function runRlsVerificationSuite({
           ? `markPaid rejected (HTTP ${markPaidRes.status}); markPending HTTP ${markPendingRes.status} stamped member_marked_pending_at`
           : `markPaid=${markPaidRes.status}, markPending=${markPendingRes.status}, status=${pendingRow?.status}`,
       );
+    }
+
+    // 9b. Method 'all': Member A sees event_date + 'all' payment, CANNOT mark paid, CAN mark pending
+    {
+      const allEventRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/events', {
+        method: 'POST',
+        headers: seedHeaders,
+        body: {
+          title: `RLS All-Methods Event ${hex}`,
+          description: 'Verifies method=all CHECK, RLS, and guard trigger',
+          deadline: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+          event_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+          event_time: null,
+          payment_enabled: true,
+          payment_method: 'all',
+          payment_amount_cents: 2500,
+          payment_currency: 'EUR',
+          payment_paypal_handle: 'groupadmin',
+          payment_iban_holder: 'Group Admin',
+          payment_iban: 'DE89370400440532013000',
+          ...(adminId ? { created_by: adminId } : {}),
+        },
+        secrets: secretsToRedact,
+      });
+      const allEventId = firstRow(allEventRes.data)?.id ?? null;
+      if (allEventId) {
+        extraEventIds.push(allEventId);
+      }
+
+      if (!allEventRes.ok || !allEventId) {
+        record(
+          '9b',
+          'Method all: Member A cannot mark paid and can mark pending',
+          false,
+          `Failed creating method=all event (HTTP ${allEventRes.status}${allEventRes.detail ? `: ${allEventRes.detail}` : ''})`,
+        );
+      } else {
+        const assignAllRes = await apiRequest(fetchImpl, baseUrl, '/rest/v1/event_members', {
+          method: 'POST',
+          headers: seedHeaders,
+          body: { event_id: allEventId, member_id: memberAId },
+          secrets: secretsToRedact,
+        });
+        const headersA = buildKeyHeaders(publicKey, accessTokenA);
+        const headersARep = { ...headersA, Prefer: 'return=representation' };
+        const allPayReadRes = await apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/rest/v1/payments?event_id=eq.${allEventId}&member_id=eq.${memberAId}&select=id,method,status`,
+          { method: 'GET', headers: headersA, secrets: secretsToRedact },
+        );
+        const allPayRow = firstRow(allPayReadRes.data);
+        const allPayId = allPayRow?.id ?? null;
+
+        if (!assignAllRes.ok || !allPayId || allPayRow?.method !== 'all') {
+          record(
+            '9b',
+            'Method all: Member A cannot mark paid and can mark pending',
+            false,
+            `assign=${assignAllRes.status}, read=${allPayReadRes.status}, method=${allPayRow?.method ?? 'none'}`,
+          );
+        } else {
+          const markPaidAllRes = await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/payments?id=eq.${allPayId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { status: 'paid' },
+              secrets: secretsToRedact,
+            },
+          );
+          const markPendingAllRes = await apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/payments?id=eq.${allPayId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { status: 'pending' },
+              secrets: secretsToRedact,
+            },
+          );
+          const pendingAllRow = firstRow(markPendingAllRes.data);
+          const ok9b =
+            isBlockedMutation(markPaidAllRes) &&
+            markPendingAllRes.ok &&
+            pendingAllRow?.method === 'all' &&
+            pendingAllRow?.status === 'pending' &&
+            Boolean(pendingAllRow?.member_marked_pending_at) &&
+            pendingAllRow?.marked_by === null &&
+            pendingAllRow?.marked_at === null;
+
+          record(
+            '9b',
+            'Method all: Member A cannot mark paid and can mark pending',
+            ok9b,
+            ok9b
+              ? `markPaid rejected (HTTP ${markPaidAllRes.status}); markPending HTTP ${markPendingAllRes.status} on method=all`
+              : `markPaid=${markPaidAllRes.status}, markPending=${markPendingAllRes.status}, status=${pendingAllRow?.status}`,
+          );
+        }
+      }
     }
 
     // 10a. Admin-JWT reads upload/payment, signs URL, approves upload & marks payment paid (or skips cleanly if adminToken is null)
@@ -1121,8 +1545,9 @@ export async function runRlsVerificationSuite({
       );
     }
 
-    // Probe Check 12 while Member A is still active/unbanned so auth.getUser() does not fail before role check (403)
+    // Probe Check 12 and Email Security Checks 13a/13b while Member A is still active/unbanned
     const check12Result = await runEdgeFunctionCheck(accessTokenA);
+    const emailChecks = await runEmailSecurityChecks(accessTokenA);
 
     // 11. Deactivated Member A is immediately blocked from reading own rows with unexpired accessTokenA
     {
@@ -1199,6 +1624,24 @@ export async function runRlsVerificationSuite({
       check12Result.ok,
       check12Result.detail,
       check12Result.skipped,
+    );
+
+    // 13a. Admin-only RLS on event_emails & event_email_logs + public health_ping()
+    record(
+      '13a',
+      'anon and Member A blocked from event_emails & event_email_logs; health_ping() returns true',
+      emailChecks.check13a.ok,
+      emailChecks.check13a.detail,
+      emailChecks.check13a.skipped,
+    );
+
+    // 13b. Edge Function send-event-emails check
+    record(
+      '13b',
+      'Edge Function send-event-emails rejects Member A (HTTP 403) and invalid cron secret (HTTP 401)',
+      emailChecks.check13b.ok,
+      emailChecks.check13b.detail,
+      emailChecks.check13b.skipped,
     );
   } finally {
     // Cleanup in reverse dependency order (best-effort)

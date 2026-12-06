@@ -69,7 +69,7 @@ export function renderAdminMembersView({ profile } = {}) {
     const saveBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary',
-      textContent: 'Save Changes',
+      textContent: 'Salva modifiche',
     });
 
     const showErr = (msg) => {
@@ -90,18 +90,18 @@ export function renderAdminMembersView({ profile } = {}) {
           const email = normalizeEmail(emailInput.value);
 
           if (!fullName) {
-            showErr('Full name is required.');
+            showErr('Il nome completo è obbligatorio.');
             nameInput.focus();
             return;
           }
           if (!validateEmail(email)) {
-            showErr('Please enter a valid email address.');
+            showErr('Inserisci un indirizzo email valido.');
             emailInput.focus();
             return;
           }
 
           saveBtn.disabled = true;
-          saveBtn.textContent = 'Saving...';
+          saveBtn.textContent = 'Salvataggio...';
 
           try {
             await callAdminMembers('update_member', {
@@ -110,19 +110,19 @@ export function renderAdminMembersView({ profile } = {}) {
               email,
             });
             closeModal();
-            showToast('Member details updated.', 'success');
+            showToast('Dati del membro aggiornati.', 'success');
             await loadMembers();
           } catch (err) {
             if (isBackendUnavailableError(err)) {
               closeModal();
               setStatus(renderPausedBanner(loadMembers));
             } else {
-              showErr(err?.message || 'Could not update member.');
+              showErr(err?.message || 'Impossibile aggiornare il membro.');
             }
           } finally {
             if (saveBtn.isConnected) {
               saveBtn.disabled = false;
-              saveBtn.textContent = 'Save Changes';
+              saveBtn.textContent = 'Salva modifiche';
             }
           }
         },
@@ -131,7 +131,7 @@ export function renderAdminMembersView({ profile } = {}) {
       el(
         'div',
         { className: 'field' },
-        el('label', { className: 'field-label', for: 'edit-member-name', textContent: 'Full name' }),
+        el('label', { className: 'field-label', for: 'edit-member-name', textContent: 'Nome completo' }),
         nameInput,
       ),
       el(
@@ -146,7 +146,7 @@ export function renderAdminMembersView({ profile } = {}) {
         el('button', {
           type: 'button',
           className: 'btn btn-secondary',
-          textContent: 'Cancel',
+          textContent: 'Annulla',
           onClick: closeModal,
         }),
         saveBtn,
@@ -154,7 +154,7 @@ export function renderAdminMembersView({ profile } = {}) {
     );
 
     openModal({
-      title: 'Edit Member',
+      title: 'Modifica membro',
       body: form,
     });
   };
@@ -163,10 +163,10 @@ export function renderAdminMembersView({ profile } = {}) {
     const confirmBtn = el('button', {
       type: 'button',
       className: 'btn btn-primary',
-      textContent: 'Reset Password',
+      textContent: 'Reimposta password',
       onClick: async () => {
         confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Resetting...';
+        confirmBtn.textContent = 'Reimpostazione...';
         try {
           const result = await callAdminMembers('reset_password', {
             user_id: member.id,
@@ -174,35 +174,35 @@ export function renderAdminMembersView({ profile } = {}) {
           closeModal();
           const creds = extractCredentialPayload(result, member.email);
           showCredentialModal({
-            title: 'Password Reset',
+            title: 'Password reimpostata',
             email: creds.email,
             password: creds.password,
-            subtitle: `A new temporary password has been generated for ${member.full_name || member.email}. All previous sessions have been revoked.`,
+            subtitle: `È stata generata una nuova password per ${member.full_name || member.email}. Tutte le sessioni precedenti sono state revocate.`,
           });
         } catch (err) {
           closeModal();
-          handleActionError(err, 'Could not reset member password.');
+          handleActionError(err, 'Impossibile reimpostare la password del membro.');
         }
       },
     });
 
     openModal({
-      title: 'Reset Member Password',
+      title: 'Reimposta password membro',
       body: el(
         'div',
         { className: 'stack-sm' },
         el('p', {
-          textContent: `Generate a new password for ${member.full_name || member.email} (${member.email})?`,
+          textContent: `Generare una nuova password per ${member.full_name || member.email} (${member.email})?`,
         }),
         el('p', {
           className: 'muted small',
           textContent:
-            'This will immediately revoke any active sessions for this member and invalidate their current password.',
+            'Tutte le sessioni attive di questo membro verranno revocate immediatamente e la password attuale non sarà più valida.',
         }),
       ),
       actions: [
         {
-          label: 'Cancel',
+          label: 'Annulla',
           variant: 'secondary',
           onClick: closeModal,
         },
@@ -215,42 +215,42 @@ export function renderAdminMembersView({ profile } = {}) {
     const confirmBtn = el('button', {
       type: 'button',
       className: 'btn btn-danger',
-      textContent: 'Deactivate',
+      textContent: 'Disattiva',
       onClick: async () => {
         confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Deactivating...';
+        confirmBtn.textContent = 'Disattivazione...';
         try {
           await callAdminMembers('set_member_active', {
             user_id: member.id,
             is_active: false,
           });
           closeModal();
-          showToast(`${member.full_name || member.email} deactivated.`, 'success');
+          showToast(`${member.full_name || member.email} disattivato.`, 'success');
           await loadMembers();
         } catch (err) {
           closeModal();
-          handleActionError(err, 'Could not deactivate member.');
+          handleActionError(err, 'Impossibile disattivare il membro.');
         }
       },
     });
 
     openModal({
-      title: 'Deactivate Member',
+      title: 'Disattiva membro',
       body: el(
         'div',
         { className: 'stack-sm' },
         el('p', {
-          textContent: `Deactivate ${member.full_name || member.email} (${member.email})?`,
+          textContent: `Disattivare ${member.full_name || member.email} (${member.email})?`,
         }),
         el('p', {
           className: 'muted small',
           textContent:
-            'They will be signed out immediately and moved to Archived. Existing event uploads and payment records remain intact.',
+            'Verrà disconnesso immediatamente e spostato tra gli archiviati. Documenti caricati e pagamenti esistenti resteranno conservati.',
         }),
       ),
       actions: [
         {
-          label: 'Cancel',
+          label: 'Annulla',
           variant: 'secondary',
           onClick: closeModal,
         },
@@ -261,18 +261,18 @@ export function renderAdminMembersView({ profile } = {}) {
 
   const handleReactivate = async (member, button) => {
     button.disabled = true;
-    button.textContent = 'Reactivating...';
+    button.textContent = 'Riattivazione...';
     try {
       await callAdminMembers('set_member_active', {
         user_id: member.id,
         is_active: true,
       });
-      showToast(`${member.full_name || member.email} reactivated.`, 'success');
+      showToast(`${member.full_name || member.email} riattivato.`, 'success');
       await loadMembers();
     } catch (err) {
       button.disabled = false;
-      button.textContent = 'Reactivate';
-      handleActionError(err, 'Could not reactivate member.');
+      button.textContent = 'Riattiva';
+      handleActionError(err, 'Impossibile riattivare il membro.');
     }
   };
 
@@ -285,13 +285,13 @@ export function renderAdminMembersView({ profile } = {}) {
     tabsSlot.appendChild(
       el(
         'div',
-        { className: 'tabs', role: 'tablist', ariaLabel: 'Member status filter' },
+        { className: 'tabs', role: 'tablist', ariaLabel: 'Filtro stato membri' },
         el('button', {
           type: 'button',
           role: 'tab',
           ariaSelected: activeTab === 'active' ? 'true' : 'false',
           className: `tab${activeTab === 'active' ? ' active' : ''}`,
-          textContent: `Active (${activeMembers.length})`,
+          textContent: `Attivi (${activeMembers.length})`,
           onClick: () => {
             activeTab = 'active';
             renderDirectory();
@@ -302,7 +302,7 @@ export function renderAdminMembersView({ profile } = {}) {
           role: 'tab',
           ariaSelected: activeTab === 'archived' ? 'true' : 'false',
           className: `tab${activeTab === 'archived' ? ' active' : ''}`,
-          textContent: `Archived (${archivedMembers.length})`,
+          textContent: `Archiviati (${archivedMembers.length})`,
           onClick: () => {
             activeTab = 'archived';
             renderDirectory();
@@ -315,7 +315,7 @@ export function renderAdminMembersView({ profile } = {}) {
 
     if (loading) {
       listSlot.appendChild(
-        el('div', { className: 'empty-state', textContent: 'Loading members...' }),
+        el('div', { className: 'empty-state', textContent: 'Caricamento membri...' }),
       );
       return;
     }
@@ -330,8 +330,8 @@ export function renderAdminMembersView({ profile } = {}) {
           className: 'empty-state',
           textContent:
             activeTab === 'active'
-              ? 'No active members found.'
-              : 'No archived members.',
+              ? 'Nessun membro attivo trovato.'
+              : 'Nessun membro archiviato.',
         }),
       );
       return;
@@ -345,28 +345,28 @@ export function renderAdminMembersView({ profile } = {}) {
       const isActive = member.is_active !== false;
 
       const badges = [
-        isAdminRole ? statusBadge('Admin', 'info') : statusBadge('Member', 'neutral'),
-        isActive ? statusBadge('Active', 'success') : statusBadge('Archived', 'neutral'),
-        isSelf ? statusBadge('You', 'warning') : null,
+        isAdminRole ? statusBadge('Admin', 'info') : statusBadge('Membro', 'neutral'),
+        isActive ? statusBadge('Attivo', 'success') : statusBadge('Archiviato', 'neutral'),
+        isSelf ? statusBadge('Tu', 'warning') : null,
       ];
 
       const actionContent = [];
       if (isAdminRole || isSelf) {
         actionContent.push(
-          el('span', { className: 'muted small', textContent: 'Managed via Supabase' }),
+          el('span', { className: 'muted small', textContent: 'Gestito via Supabase' }),
         );
       } else {
         actionContent.push(
           el('button', {
             type: 'button',
             className: 'btn btn-secondary btn-sm',
-            textContent: 'Edit',
+            textContent: 'Modifica',
             onClick: () => openEditModal(member),
           }),
           el('button', {
             type: 'button',
             className: 'btn btn-secondary btn-sm',
-            textContent: 'Reset Password',
+            textContent: 'Reimposta password',
             onClick: () => openResetPasswordConfirm(member),
           }),
         );
@@ -376,7 +376,7 @@ export function renderAdminMembersView({ profile } = {}) {
             el('button', {
               type: 'button',
               className: 'btn btn-danger btn-sm',
-              textContent: 'Deactivate',
+              textContent: 'Disattiva',
               onClick: () => openDeactivateConfirm(member),
             }),
           );
@@ -384,7 +384,7 @@ export function renderAdminMembersView({ profile } = {}) {
           const reactivateBtn = el('button', {
             type: 'button',
             className: 'btn btn-secondary btn-sm',
-            textContent: 'Reactivate',
+            textContent: 'Riattiva',
             onClick: () => handleReactivate(member, reactivateBtn),
           });
           actionContent.push(reactivateBtn);
@@ -403,7 +403,7 @@ export function renderAdminMembersView({ profile } = {}) {
               { className: 'row-wrap' },
               el('span', {
                 className: 'member-name',
-                textContent: member.full_name || member.email || 'Unnamed member',
+                textContent: member.full_name || member.email || 'Membro senza nome',
               }),
               badges,
             ),
@@ -431,7 +431,7 @@ export function renderAdminMembersView({ profile } = {}) {
       if (isBackendUnavailableError(err)) {
         setStatus(renderPausedBanner(loadMembers));
       } else {
-        setStatus(renderErrorBanner(err?.message || 'Unable to load members.', loadMembers));
+        setStatus(renderErrorBanner(err?.message || 'Impossibile caricare i membri.', loadMembers));
       }
     } finally {
       loading = false;
@@ -445,7 +445,7 @@ export function renderAdminMembersView({ profile } = {}) {
     name: 'full_name',
     type: 'text',
     className: 'input',
-    placeholder: 'Alex Rossi',
+    placeholder: 'Mario Rossi',
     required: true,
   });
   const createEmailInput = el('input', {
@@ -453,14 +453,14 @@ export function renderAdminMembersView({ profile } = {}) {
     name: 'email',
     type: 'email',
     className: 'input',
-    placeholder: 'alex@example.com',
+    placeholder: 'mario@esempio.it',
     required: true,
   });
   const createErrorSlot = el('div', { className: 'banner banner-danger hidden', role: 'alert' });
   const createSubmitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary',
-    textContent: 'Create Member',
+    textContent: 'Crea membro',
   });
 
   const showCreateError = (msg) => {
@@ -481,18 +481,18 @@ export function renderAdminMembersView({ profile } = {}) {
         const email = normalizeEmail(createEmailInput.value);
 
         if (!fullName) {
-          showCreateError('Full name is required.');
+          showCreateError('Il nome completo è obbligatorio.');
           createNameInput.focus();
           return;
         }
         if (!validateEmail(email)) {
-          showCreateError('Please enter a valid email address.');
+          showCreateError('Inserisci un indirizzo email valido.');
           createEmailInput.focus();
           return;
         }
 
         createSubmitBtn.disabled = true;
-        createSubmitBtn.textContent = 'Creating...';
+        createSubmitBtn.textContent = 'Creazione...';
 
         try {
           const result = await callAdminMembers('create_member', {
@@ -502,22 +502,22 @@ export function renderAdminMembersView({ profile } = {}) {
           createForm.reset();
           const creds = extractCredentialPayload(result, email);
           showCredentialModal({
-            title: 'Member Created',
+            title: 'Membro creato',
             email: creds.email,
             password: creds.password,
-            subtitle: `Share these credentials with ${fullName}. Members cannot change or reset their own password.`,
+            subtitle: `Condividi queste credenziali con ${fullName}. I membri non possono modificare o reimpostare la propria password.`,
           });
           await loadMembers();
         } catch (err) {
           if (isBackendUnavailableError(err)) {
             setStatus(renderPausedBanner(loadMembers));
           } else {
-            showCreateError(err?.message || 'Could not create member.');
+            showCreateError(err?.message || 'Impossibile creare il membro.');
           }
         } finally {
           if (createSubmitBtn.isConnected) {
             createSubmitBtn.disabled = false;
-            createSubmitBtn.textContent = 'Create Member';
+            createSubmitBtn.textContent = 'Crea membro';
           }
         }
       },
@@ -532,7 +532,7 @@ export function renderAdminMembersView({ profile } = {}) {
         el('label', {
           className: 'field-label',
           for: 'create-member-name',
-          textContent: 'Full name',
+          textContent: 'Nome completo',
         }),
         createNameInput,
       ),
@@ -549,7 +549,7 @@ export function renderAdminMembersView({ profile } = {}) {
     ),
     el('div', { className: 'row-between' }, el('span', {
       className: 'muted small',
-      textContent: 'A strong random password will be generated once for you to share.',
+      textContent: 'Verrà generata una password sicura una tantum da consegnare al membro.',
     }), createSubmitBtn),
   );
 
@@ -559,10 +559,10 @@ export function renderAdminMembersView({ profile } = {}) {
     el(
       'div',
       { className: 'stack-sm' },
-      el('h2', { className: 'card-title', textContent: 'Create Member' }),
+      el('h2', { className: 'card-title', textContent: 'Crea membro' }),
       el('p', {
         className: 'card-subtitle',
-        textContent: 'Provision a new member account with a generated one-time password.',
+        textContent: 'Crea un nuovo account membro con password generata una sola volta.',
       }),
     ),
     createForm,
@@ -574,7 +574,7 @@ export function renderAdminMembersView({ profile } = {}) {
     el(
       'div',
       { className: 'row-between' },
-      el('h2', { className: 'card-title', textContent: 'Member Directory' }),
+      el('h2', { className: 'card-title', textContent: 'Elenco membri' }),
       tabsSlot,
     ),
     listSlot,
@@ -587,11 +587,11 @@ export function renderAdminMembersView({ profile } = {}) {
       el(
         'div',
         null,
-        el('h1', { className: 'page-title', textContent: 'Members' }),
+        el('h1', { className: 'page-title', textContent: 'Membri' }),
         el('p', {
           className: 'muted small',
           textContent:
-            'Manage group accounts, reset forgotten passwords, and archive inactive members.',
+            'Gestisci gli account del gruppo, reimposta le password e archivia i membri inattivi.',
         }),
       ),
     ),

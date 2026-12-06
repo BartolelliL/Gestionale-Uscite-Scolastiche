@@ -89,8 +89,11 @@ function createMockSupabaseFetch({
   secretKey,
   existingAdmin = null,
   edgeFunctionStatus = 403,
+  emailEdgeFunctionStatus = 403,
   leakCrossMemberReads = false,
+  leakEmailTables = false,
   allowSelfApproveUpload = false,
+  allowMemberPaperDelivered = false,
   allowSelfMarkPaid = false,
   allowDeactivatedMemberRead = false,
 }) {
@@ -103,6 +106,8 @@ function createMockSupabaseFetch({
   const requirements = new Map();
   const uploads = new Map();
   const payments = new Map();
+  const eventEmails = new Map();
+  const eventEmailLogs = new Map();
   const storageObjects = new Map();
 
   const authHeadersSeen = [];
@@ -306,6 +311,26 @@ function createMockSupabaseFetch({
       return jsonResponse(edgeFunctionStatus, { ok: true, member: { id: randomUUID() } });
     }
 
+    // Edge Function: send-event-emails
+    if (method === 'POST' && pathname === '/functions/v1/send-event-emails') {
+      if (emailEdgeFunctionStatus === 404) {
+        return jsonResponse(404, { message: 'Function not found' });
+      }
+      const cronHeader = readHeader(headers, 'x-cron-secret');
+      if (cronHeader) {
+        return jsonResponse(401, { error: 'Invalid cron secret' });
+      }
+      if (emailEdgeFunctionStatus === 403) {
+        return jsonResponse(403, { error: 'Forbidden: active admin required' });
+      }
+      return jsonResponse(emailEdgeFunctionStatus, { ok: true });
+    }
+
+    // RPC: health_ping
+    if (method === 'POST' && pathname === '/rest/v1/rpc/health_ping') {
+      return jsonResponse(200, true);
+    }
+
     // Storage: sign URL
     const signMatch = pathname.match(/^\/storage\/v1\/object\/sign\/event-documents\/(.+)$/);
     if (method === 'POST' && signMatch) {
@@ -389,15 +414,15 @@ function createMockSupabaseFetch({
             return jsonResponse(403, { error: 'Storage RLS violation' });
           }
 
-          const hasApprovedUpload = [...uploads.values()].some(
+          const hasLockedUpload = [...uploads.values()].some(
             (u) =>
               u.event_id === pathEventId &&
               u.member_id === pathMemberId &&
               u.requirement_id === pathReqId &&
-              u.status === 'approved',
+              (u.status === 'approved' || u.status === 'paper_delivered'),
           );
-          if (hasApprovedUpload) {
-            return jsonResponse(403, { error: 'Approved document cannot be replaced' });
+          if (hasLockedUpload) {
+            return jsonResponse(403, { error: 'Approved or paper-delivered document cannot be replaced' });
           }
         }
 
@@ -469,6 +494,13 @@ function createMockSupabaseFetch({
           ...body,
         };
         events.set(ev.id, ev);
+        const seedEmailId = randomUUID();
+        eventEmails.set(seedEmailId, {
+          id: seedEmailId,
+          event_id: ev.id,
+          email_type: 'deadline',
+          subject: 'Esito partecipazione',
+        });
         return jsonResponse(201, [{ ...ev }]);
       }
 
@@ -490,6 +522,12 @@ function createMockSupabaseFetch({
           }
           for (const [pid, p] of payments.entries()) {
             if (p.event_id === targetId) payments.delete(pid);
+          }
+          for (const [eid, ee] of eventEmails.entries()) {
+            if (ee.event_id === targetId) eventEmails.delete(eid);
+          }
+          for (const [lid, lg] of eventEmailLogs.entries()) {
+            if (lg.event_id === targetId) eventEmailLogs.delete(lid);
           }
         }
         return jsonResponse(200, []);
@@ -600,32 +638,56 @@ function createMockSupabaseFetch({
       }
 
       if (method === 'POST') {
-        const isAllowed =
+        const isAdminOrService =
           ctx.kind === 'service_role' ||
-          (ctx.kind === 'user' &&
-            ctx.profile.is_active === true &&
-            body.member_id === ctx.user.id &&
-            isAssigned(ctx.user.id, body.event_id) &&
-            body.status === 'uploaded');
+          (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+        const isMemberAllowed =
+          ctx.kind === 'user' &&
+          ctx.profile.is_active === true &&
+          body.member_id === ctx.user.id &&
+          isAssigned(ctx.user.id, body.event_id) &&
+          (body.status === 'uploaded' ||
+            (allowMemberPaperDelivered && body.status === 'paper_delivered'));
+        const isAllowed =
+          (isAdminOrService &&
+            (body.status === 'uploaded' || body.status === 'paper_delivered')) ||
+          isMemberAllowed;
         if (!isAllowed) {
           return jsonResponse(403, { message: 'Upload insert rejected by RLS' });
         }
+        const status = body.status === 'paper_delivered' ? 'paper_delivered' : 'uploaded';
         const row = {
           id: randomUUID(),
           requirement_id: body.requirement_id,
           event_id: body.event_id,
           member_id: body.member_id,
-          file_path: body.file_path,
-          file_name: body.file_name,
-          mime_type: body.mime_type,
-          file_size_bytes: body.file_size_bytes,
-          status: 'uploaded',
-          review_note: null,
-          reviewed_by: null,
-          reviewed_at: null,
+          file_path: status === 'paper_delivered' ? null : body.file_path,
+          file_name: status === 'paper_delivered' ? null : body.file_name,
+          mime_type: status === 'paper_delivered' ? null : body.mime_type,
+          file_size_bytes: status === 'paper_delivered' ? null : body.file_size_bytes,
+          status,
+          review_note: status === 'paper_delivered' ? (body.review_note ?? null) : null,
+          reviewed_by:
+            status === 'paper_delivered' ? (ctx.user?.id ?? 'service_role') : null,
+          reviewed_at: status === 'paper_delivered' ? new Date().toISOString() : null,
         };
         uploads.set(row.id, row);
         return jsonResponse(201, [{ ...row }]);
+      }
+
+      if (method === 'DELETE') {
+        const idEq = url.searchParams.get('id');
+        const targetId = idEq?.startsWith('eq.') ? idEq.slice(3) : null;
+        const isAdminOrService =
+          ctx.kind === 'service_role' ||
+          (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+        if (!isAdminOrService) {
+          return jsonResponse(403, { message: 'Forbidden' });
+        }
+        if (targetId) {
+          uploads.delete(targetId);
+        }
+        return jsonResponse(200, []);
       }
 
       if (method === 'PATCH') {
@@ -642,7 +704,11 @@ function createMockSupabaseFetch({
 
         if (isAdminOrService) {
           Object.assign(row, body);
-          if (body.status === 'approved' || body.status === 'rejected') {
+          if (
+            body.status === 'approved' ||
+            body.status === 'rejected' ||
+            body.status === 'paper_delivered'
+          ) {
             row.reviewed_by = ctx.user?.id ?? 'service_role';
             row.reviewed_at = new Date().toISOString();
           }
@@ -657,8 +723,8 @@ function createMockSupabaseFetch({
           return jsonResponse(403, { message: 'Forbidden' });
         }
 
-        if (row.status === 'approved') {
-          return jsonResponse(403, { message: 'Approved uploads are locked' });
+        if (row.status === 'approved' || row.status === 'paper_delivered') {
+          return jsonResponse(403, { message: 'Approved or paper-delivered uploads are locked' });
         }
 
         const touchesReviewFields =
@@ -729,13 +795,60 @@ function createMockSupabaseFetch({
           return jsonResponse(200, [{ ...row }]);
         }
 
-        if (body.status === 'pending' && row.status === 'to_pay') {
+        if (
+          body.status === 'pending' &&
+          row.status === 'to_pay' &&
+          ['paypal', 'iban', 'all'].includes(row.method)
+        ) {
           row.status = 'pending';
           row.member_marked_pending_at = new Date().toISOString();
           return jsonResponse(200, [{ ...row }]);
         }
 
         return jsonResponse(403, { message: 'Invalid payment status transition for member' });
+      }
+    }
+
+    // REST: event_emails
+    if (pathname === '/rest/v1/event_emails') {
+      const isAdminOrService =
+        ctx.kind === 'service_role' ||
+        (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+      if (method === 'GET') {
+        const visible = isAdminOrService || leakEmailTables ? [...eventEmails.values()] : [];
+        return jsonResponse(200, filterAndProject(visible, url));
+      }
+      if (!isAdminOrService && !leakEmailTables) {
+        return jsonResponse(403, { message: 'Only admin can modify event_emails' });
+      }
+      if (method === 'POST') {
+        const row = { id: randomUUID(), ...body };
+        eventEmails.set(row.id, row);
+        return jsonResponse(201, [{ ...row }]);
+      }
+      if (method === 'PATCH') {
+        const matched = filterRows([...eventEmails.values()], url);
+        const updated = matched.map((r) => ({ ...r, ...body }));
+        return jsonResponse(200, updated);
+      }
+    }
+
+    // REST: event_email_logs
+    if (pathname === '/rest/v1/event_email_logs') {
+      const isAdminOrService =
+        ctx.kind === 'service_role' ||
+        (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+      if (method === 'GET') {
+        const visible = isAdminOrService || leakEmailTables ? [...eventEmailLogs.values()] : [];
+        return jsonResponse(200, filterAndProject(visible, url));
+      }
+      if (method === 'POST') {
+        if (ctx.kind !== 'service_role' && !leakEmailTables) {
+          return jsonResponse(403, { message: 'Only backend sender can insert event_email_logs' });
+        }
+        const row = { id: randomUUID(), ...body };
+        eventEmailLogs.set(row.id, row);
+        return jsonResponse(201, [{ ...row }]);
       }
     }
 
@@ -786,7 +899,7 @@ test('Happy path 1: fresh DB (0 admins) + sb_publishable_/sb_secret_ keys + Edge
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 13);
+  assert.equal(summary.results.length, 17);
   assert.equal(
     summary.results.every((r) => r.ok === true && r.skipped === false),
     true,
@@ -810,7 +923,7 @@ test('Happy path 1: fresh DB (0 admins) + sb_publishable_/sb_secret_ keys + Edge
   // Temp admin + Member A + Member B + event + storage all cleaned up in finally
   assert.equal(mock.state.createdUserIds.length, 3);
   assert.equal(mock.state.deletedUserIds.length, 3);
-  assert.equal(mock.state.deletedEventIds.length, 1);
+  assert.equal(mock.state.deletedEventIds.length, 2);
   assert.equal(mock.state.deletedStoragePaths.length, 1);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.profiles.size, 0);
@@ -834,6 +947,7 @@ test('Happy path 2: existing admin without ADMIN_EMAIL/ADMIN_PASSWORD + legacy J
     secretKey: LEGACY_SECRET_JWT,
     existingAdmin,
     edgeFunctionStatus: 404,
+    emailEdgeFunctionStatus: 404,
   });
 
   const summary = await runRlsVerificationSuite({
@@ -845,11 +959,13 @@ test('Happy path 2: existing admin without ADMIN_EMAIL/ADMIN_PASSWORD + legacy J
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 13);
+  assert.equal(summary.results.length, 17);
 
   const check10a = summary.results.find((r) => r.id === '10a');
   const check10b = summary.results.find((r) => r.id === '10b');
   const check12 = summary.results.find((r) => r.id === 12);
+  const check13a = summary.results.find((r) => r.id === '13a');
+  const check13b = summary.results.find((r) => r.id === '13b');
 
   assert.equal(check10a?.skipped, true);
   assert.equal(check10a?.ok, true);
@@ -857,10 +973,14 @@ test('Happy path 2: existing admin without ADMIN_EMAIL/ADMIN_PASSWORD + legacy J
   assert.equal(check10b?.ok, true);
   assert.equal(check12?.skipped, true);
   assert.equal(check12?.ok, true);
+  assert.equal(check13a?.skipped, false);
+  assert.equal(check13a?.ok, true);
+  assert.equal(check13b?.skipped, true);
+  assert.equal(check13b?.ok, true);
 
   for (const r of summary.results) {
     assert.equal(r.ok, true);
-    if (r.id !== '10a' && r.id !== 12) {
+    if (r.id !== '10a' && r.id !== 12 && r.id !== '13b') {
       assert.equal(r.skipped, false, `Expected check ${r.id} not to be skipped`);
     }
   }
@@ -901,7 +1021,7 @@ test('Happy path 3: existing admin WITH ADMIN_EMAIL/ADMIN_PASSWORD runs Check 10
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 13);
+  assert.equal(summary.results.length, 17);
 
   const check10a = summary.results.find((r) => r.id === '10a');
   assert.equal(check10a?.skipped, false);
@@ -1019,4 +1139,52 @@ test('Regression: deactivated Member A still able to read own data fails Check 1
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.storageObjects.size, 0);
+});
+
+test('Regression: member inserting paper_delivered fails Check 8b and still cleans up all temp state in finally', async () => {
+  const mock = createMockSupabaseFetch({
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    allowMemberPaperDelivered: true,
+  });
+
+  const summary = await runRlsVerificationSuite({
+    supabaseUrl: 'https://mock.supabase.local',
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    fetchImpl: mock.fetchImpl,
+    logger: SILENT_LOGGER,
+  });
+
+  assert.equal(summary.passed, false);
+  const check8b = summary.results.find((r) => r.id === '8b');
+  assert.equal(check8b?.ok, false);
+
+  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.users.size, 0);
+  assert.equal(mock.state.events.size, 0);
+  assert.equal(mock.state.uploads.size, 0);
+  assert.equal(mock.state.storageObjects.size, 0);
+});
+
+test('Regression: leaking event_emails/event_email_logs fails Check 13a and cleans up temp state', async () => {
+  const mock = createMockSupabaseFetch({
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    leakEmailTables: true,
+  });
+
+  const summary = await runRlsVerificationSuite({
+    supabaseUrl: 'https://mock.supabase.local',
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    fetchImpl: mock.fetchImpl,
+    logger: SILENT_LOGGER,
+  });
+
+  assert.equal(summary.passed, false);
+  const check13a = summary.results.find((r) => r.id === '13a');
+  assert.equal(check13a?.ok, false);
+  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.events.size, 0);
 });

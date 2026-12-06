@@ -1,0 +1,74 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Esegue il ping ogni 3 giorni alle 08:00 UTC per evitare la pausa dopo 7 giorni di inattività.
+    - cron: '0 8 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health-ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve public Supabase configuration
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import { CONFIG } from './docs/config.js';
+
+          const url = String(process.env.VAR_SUPABASE_URL || CONFIG.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+          const publicKey = String(process.env.VAR_SUPABASE_PUBLIC_KEY || CONFIG.SUPABASE_PUBLIC_KEY || '').trim();
+
+          if (
+            !/^https:\/\/[a-z0-9.-]+$/i.test(url) ||
+            !publicKey ||
+            /[\r\n]/.test(publicKey) ||
+            /^sb_secret_/i.test(publicKey) ||
+            url.includes('YOUR_') ||
+            publicKey.includes('YOUR_')
+          ) {
+            console.error('docs/config.js non contiene URL o chiave pubblica validi (nessuna chiave segreta ammessa).');
+            process.exit(1);
+          }
+
+          const jwtParts = publicKey.split('.');
+          if (jwtParts.length === 3) {
+            try {
+              const payload = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8'));
+              if (payload?.role === 'service_role') {
+                console.error('Rifiutata chiave service_role nel workflow keepalive.');
+                process.exit(1);
+              }
+            } catch {
+              // Non-JSON payload ignored cleanly.
+            }
+          }
+
+          fs.appendFileSync(
+            process.env.GITHUB_ENV,
+            `SUPABASE_URL=${url}\nSUPABASE_PUBLIC_KEY=${publicKey}\n`,
+          );
+          EOF
+        env:
+          VAR_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          VAR_SUPABASE_PUBLIC_KEY: ${{ vars.SUPABASE_PUBLIC_KEY }}
+
+      - name: Call public read-only health_ping RPC
+        run: |
+          RESPONSE=$(curl -fsS --max-time 25 \
+            -X POST "${SUPABASE_URL}/rest/v1/rpc/health_ping" \
+            -H "apikey: ${SUPABASE_PUBLIC_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          echo "health_ping response: ${RESPONSE}"
+          if [ "${RESPONSE}" != "true" ]; then
+            echo "Risposta inattesa da health_ping: ${RESPONSE}"
+            exit 1
+          fi

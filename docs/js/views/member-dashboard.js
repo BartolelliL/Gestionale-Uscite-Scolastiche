@@ -6,11 +6,13 @@ import {
   uploadMemberDocument,
 } from '../api.js';
 import { buildPaymentInstructions } from '../payments.js';
+import { evaluateMemberParticipation } from '../participation.js';
 import {
   createCopyButton,
   openExternalUrlWithFallback,
   renderDeadlineBadge,
   renderErrorBanner,
+  renderParticipationBadge,
   renderPausedBanner,
   renderUploadStatusBadge,
   showToast,
@@ -22,25 +24,27 @@ import {
   formatBytes,
   formatCents,
   formatDateTime,
+  formatEventDate,
   isBackendUnavailableError,
   validateUploadFile,
 } from '../utils.js';
 
 const MEMBER_PAYMENT_STATUS_META = {
-  paid: { label: 'Paid', variant: 'success' },
-  pending: { label: 'Pending', variant: 'warning' },
-  to_pay: { label: 'To pay', variant: 'neutral' },
+  paid: { label: 'Pagato', variant: 'success' },
+  pending: { label: 'In attesa', variant: 'warning' },
+  to_pay: { label: 'Da pagare', variant: 'neutral' },
 };
 
 const PAYMENT_METHOD_LABELS = {
   paypal: 'PayPal',
-  iban: 'Bank Transfer (IBAN)',
-  physical: 'Physical / Cash',
+  iban: 'Bonifico (IBAN)',
+  physical: 'Fisico / Contanti',
+  all: 'Tutti i metodi accettati',
 };
 
 function renderMemberPaymentBadge(ev) {
   if (!ev?.payment_enabled && ev?.payment?.status !== 'paid') {
-    return statusBadge('No payment', 'neutral');
+    return statusBadge('Nessun pagamento', 'neutral');
   }
   const status = ev.payment?.status || 'to_pay';
   const meta = MEMBER_PAYMENT_STATUS_META[status] || MEMBER_PAYMENT_STATUS_META.to_pay;
@@ -90,7 +94,7 @@ export function renderMemberDashboardView({ profile } = {}) {
         'label',
         { className: 'toggle-pill', for: 'member-show-archived' },
         toggleInput,
-        el('span', { textContent: `Show archived events (${archivedCount})` }),
+        el('span', { textContent: `Mostra eventi archiviati (${archivedCount})` }),
       ),
     );
   };
@@ -101,6 +105,7 @@ export function renderMemberDashboardView({ profile } = {}) {
     const isUploading = uploadingKeys.has(reqKey);
     const inlineError = errorByReqKey.get(reqKey) || '';
     const isApproved = upload?.status === 'approved';
+    const isPaperDelivered = upload?.status === 'paper_delivered';
 
     const itemChildren = [
       el(
@@ -111,8 +116,8 @@ export function renderMemberDashboardView({ profile } = {}) {
           { className: 'row-wrap' },
           el('span', { className: 'checklist-name', textContent: req.name }),
           req.is_required
-            ? statusBadge('Must-have', 'info')
-            : statusBadge('Optional', 'neutral'),
+            ? statusBadge('Obbligatorio', 'info')
+            : statusBadge('Opzionale', 'neutral'),
         ),
         renderUploadStatusBadge(upload, req.is_required),
       ),
@@ -125,24 +130,41 @@ export function renderMemberDashboardView({ profile } = {}) {
           { className: 'callout callout-danger small', role: 'note' },
           upload.review_note
             ? [
-                el('strong', { textContent: 'Rejection note: ' }),
+                el('strong', { textContent: 'Motivo del rifiuto: ' }),
                 el('span', { textContent: upload.review_note }),
               ]
             : el('span', {
-                textContent: 'This document was rejected. Please upload a replacement file.',
+                textContent: 'Questo documento è stato rifiutato. Carica un nuovo file.',
               }),
         ),
       );
+    } else if (isPaperDelivered) {
+      itemChildren.push(
+        el('div', {
+          className: 'checklist-file-meta small muted',
+          textContent: `Consegnato in forma cartacea${upload.reviewed_at ? ` il ${formatDateTime(upload.reviewed_at)}` : ''}`,
+        }),
+      );
+      if (upload.review_note) {
+        itemChildren.push(
+          el(
+            'div',
+            { className: 'callout callout-neutral small', role: 'note' },
+            el('strong', { textContent: 'Nota: ' }),
+            el('span', { textContent: upload.review_note }),
+          ),
+        );
+      }
     }
 
-    if (upload) {
+    if (upload && !isPaperDelivered && upload.file_path) {
       itemChildren.push(
         el(
           'div',
           { className: 'checklist-file-meta small muted' },
           el('span', { className: 'checklist-filename', textContent: upload.file_name }),
           el('span', {
-            textContent: `· ${formatBytes(upload.file_size_bytes)} · Uploaded ${formatDateTime(upload.uploaded_at)}`,
+            textContent: `· ${formatBytes(upload.file_size_bytes)} · Caricato il ${formatDateTime(upload.uploaded_at)}`,
           }),
         ),
       );
@@ -161,27 +183,27 @@ export function renderMemberDashboardView({ profile } = {}) {
     const fallbackSlot = el('div', { className: 'hidden' });
     const actionsRow = el('div', { className: 'row-wrap checklist-actions' });
 
-    if (upload) {
+    if (upload && !isPaperDelivered && upload.file_path) {
       const viewBtn = el('button', {
         type: 'button',
         className: 'btn btn-secondary btn-sm',
-        textContent: 'View file',
+        textContent: 'Visualizza file',
         onClick: async () => {
           viewBtn.disabled = true;
-          viewBtn.textContent = 'Opening...';
+          viewBtn.textContent = 'Apertura...';
           try {
             const signedUrl = await createDocumentSignedUrl(upload.file_path);
-            openExternalUrlWithFallback(signedUrl, fallbackSlot, `Open ${upload.file_name}`);
+            openExternalUrlWithFallback(signedUrl, fallbackSlot, `Apri ${upload.file_name}`);
           } catch (err) {
             if (isBackendUnavailableError(err)) {
               setStatus(renderPausedBanner(loadEvents));
             } else {
-              showToast(err?.message || 'Could not open file.', 'danger');
+              showToast(err?.message || 'Impossibile aprire il file.', 'danger');
             }
           } finally {
             if (viewBtn.isConnected) {
               viewBtn.disabled = false;
-              viewBtn.textContent = 'View file';
+              viewBtn.textContent = 'Visualizza file';
             }
           }
         },
@@ -193,7 +215,14 @@ export function renderMemberDashboardView({ profile } = {}) {
       actionsRow.appendChild(
         el('span', {
           className: 'lock-notice small',
-          textContent: 'Approved (locked)',
+          textContent: 'Approvato (bloccato)',
+        }),
+      );
+    } else if (isPaperDelivered) {
+      actionsRow.appendChild(
+        el('span', {
+          className: 'lock-notice small',
+          textContent: 'Consegnato in forma cartacea (confermato)',
         }),
       );
     } else {
@@ -240,15 +269,15 @@ export function renderMemberDashboardView({ profile } = {}) {
             } else {
               ev.uploads.push(savedUpload);
             }
-            showToast(`Uploaded "${savedUpload.file_name}".`, 'success');
+            showToast(`File "${savedUpload.file_name}" caricato.`, 'success');
           } catch (err) {
             if (isBackendUnavailableError(err)) {
               setStatus(renderPausedBanner(loadEvents));
             } else {
-              const message = err?.message || 'Could not upload document.';
+              const message = err?.message || 'Impossibile caricare il documento.';
               errorByReqKey.set(reqKey, message);
               showToast(message, 'danger');
-              if (/approved/i.test(message)) {
+              if (/approved|approvat|paper|cartace/i.test(message)) {
                 void loadEvents();
               }
             }
@@ -269,10 +298,10 @@ export function renderMemberDashboardView({ profile } = {}) {
         el('span', {
           className: `btn btn-sm ${upload ? 'btn-secondary' : 'btn-primary'} file-picker-btn`,
           textContent: isUploading
-            ? 'Uploading...'
+            ? 'Caricamento...'
             : upload
-              ? 'Replace file'
-              : 'Upload file',
+              ? 'Sostituisci file'
+              : 'Carica file',
         }),
       );
       actionsRow.appendChild(picker);
@@ -291,12 +320,12 @@ export function renderMemberDashboardView({ profile } = {}) {
         el(
           'div',
           { className: 'row-between' },
-          el('span', { className: 'kv-label', textContent: 'Payment' }),
-          statusBadge('No payment', 'neutral'),
+          el('span', { className: 'kv-label', textContent: 'Pagamento' }),
+          statusBadge('Nessun pagamento', 'neutral'),
         ),
         el('p', {
           className: 'muted small no-margin',
-          textContent: 'No payment is required for this event.',
+          textContent: 'Nessun pagamento richiesto per questo evento.',
         }),
       );
     }
@@ -315,7 +344,7 @@ export function renderMemberDashboardView({ profile } = {}) {
     const instructions = buildPaymentInstructions(effectiveEvent, memberName);
     const payStatus = ev.payment?.status || 'to_pay';
     const method = instructions?.method || effectiveEvent.payment_method || '';
-    const methodLabel = PAYMENT_METHOD_LABELS[method] || method || 'Payment';
+    const methodLabel = PAYMENT_METHOD_LABELS[method] || method || 'Pagamento';
     const currency = instructions?.currency || effectiveEvent.payment_currency || 'EUR';
     const amountText =
       instructions?.formattedAmount ??
@@ -328,7 +357,7 @@ export function renderMemberDashboardView({ profile } = {}) {
         el(
           'div',
           { className: 'row-wrap' },
-          el('span', { className: 'kv-label', textContent: 'Payment' }),
+          el('span', { className: 'kv-label', textContent: 'Pagamento' }),
           el('span', {
             className: 'small payment-amount',
             textContent: `${methodLabel} · ${amountText} (${currency})`,
@@ -340,8 +369,8 @@ export function renderMemberDashboardView({ profile } = {}) {
 
     if (payStatus === 'paid') {
       const confirmedText = ev.payment?.marked_at
-        ? `Payment confirmed on ${formatDateTime(ev.payment.marked_at)}.`
-        : 'Payment confirmed.';
+        ? `Pagamento confermato il ${formatDateTime(ev.payment.marked_at)}.`
+        : 'Pagamento confermato.';
       children.push(
         el(
           'div',
@@ -351,8 +380,8 @@ export function renderMemberDashboardView({ profile } = {}) {
       );
     } else if (payStatus === 'pending') {
       const pendingText = ev.payment?.member_marked_pending_at
-        ? `Marked as paid — awaiting admin confirmation (${formatDateTime(ev.payment.member_marked_pending_at)}).`
-        : 'Marked as paid — awaiting admin confirmation.';
+        ? `Segnalato come pagato — in attesa di conferma dell'admin (${formatDateTime(ev.payment.member_marked_pending_at)}).`
+        : "Segnalato come pagato — in attesa di conferma dell'admin.";
       children.push(
         el(
           'div',
@@ -367,7 +396,7 @@ export function renderMemberDashboardView({ profile } = {}) {
         el(
           'div',
           { className: 'callout callout-neutral small', role: 'note' },
-          el('strong', { textContent: 'Admin note: ' }),
+          el('strong', { textContent: "Nota dell'admin: " }),
           el('span', { textContent: ev.payment.note }),
         ),
       );
@@ -383,7 +412,7 @@ export function renderMemberDashboardView({ profile } = {}) {
           type: 'button',
           className: `btn ${variantClass} btn-sm`,
           disabled: isMarking,
-          textContent: isMarking ? 'Updating...' : "I've paid",
+          textContent: isMarking ? 'Aggiornamento...' : 'Ho pagato',
           onClick: async () => {
             if (markingPaymentIds.has(paymentId)) return;
             markingPaymentIds.add(paymentId);
@@ -392,14 +421,14 @@ export function renderMemberDashboardView({ profile } = {}) {
             try {
               const updatedPayment = await markPaymentPendingByMember(paymentId);
               ev.payment = updatedPayment;
-              showToast('Marked as paid — awaiting admin confirmation.', 'success');
+              showToast("Segnalato come pagato — in attesa di conferma dell'admin.", 'success');
             } catch (err) {
               if (isBackendUnavailableError(err)) {
                 setStatus(renderPausedBanner(loadEvents));
               } else {
-                const message = err?.message || 'Could not update payment status.';
+                const message = err?.message || 'Impossibile aggiornare lo stato del pagamento.';
                 showToast(message, 'danger');
-                if (/forbidden|transition|status/i.test(message)) {
+                if (/forbidden|transition|status|consentit/i.test(message)) {
                   void loadEvents();
                 }
               }
@@ -422,7 +451,7 @@ export function renderMemberDashboardView({ profile } = {}) {
               target: '_blank',
               rel: 'noopener noreferrer',
               className: 'btn btn-primary btn-sm',
-              textContent: 'Pay with PayPal',
+              textContent: 'Paga con PayPal',
             }),
           );
         }
@@ -440,20 +469,20 @@ export function renderMemberDashboardView({ profile } = {}) {
               el(
                 'div',
                 { className: 'kv-item grow' },
-                el('span', { className: 'kv-label', textContent: 'Reference / Note' }),
+                el('span', { className: 'kv-label', textContent: 'Causale / Riferimento' }),
                 el('span', {
                   className: 'kv-value mono',
                   textContent: instructions.reference,
                 }),
               ),
-              createCopyButton('Copy reference', instructions.reference),
+              createCopyButton('Copia causale', instructions.reference),
             ),
           );
           instructionsBox.appendChild(
             el('p', {
               className: 'muted small no-margin',
               textContent:
-                'Include this reference in your PayPal payment note so your admin can confirm it.',
+                "Inserisci questa causale nelle note del pagamento PayPal per facilitare la conferma dell'admin.",
             }),
           );
         }
@@ -462,7 +491,7 @@ export function renderMemberDashboardView({ profile } = {}) {
           el(
             'div',
             { className: 'kv-item' },
-            el('span', { className: 'kv-label', textContent: 'Account Holder' }),
+            el('span', { className: 'kv-label', textContent: 'Intestatario' }),
             el('span', {
               className: 'kv-value',
               textContent: instructions.ibanHolder || '—',
@@ -484,7 +513,7 @@ export function renderMemberDashboardView({ profile } = {}) {
               }),
             ),
             instructions.ibanRaw || instructions.ibanFormatted
-              ? createCopyButton('Copy IBAN', instructions.ibanRaw || instructions.ibanFormatted)
+              ? createCopyButton('Copia IBAN', instructions.ibanRaw || instructions.ibanFormatted)
               : null,
           ),
         );
@@ -497,13 +526,13 @@ export function renderMemberDashboardView({ profile } = {}) {
               el(
                 'div',
                 { className: 'kv-item grow' },
-                el('span', { className: 'kv-label', textContent: 'Causale / Reference' }),
+                el('span', { className: 'kv-label', textContent: 'Causale' }),
                 el('span', {
                   className: 'kv-value mono',
                   textContent: instructions.reference,
                 }),
               ),
-              createCopyButton('Copy reference', instructions.reference),
+              createCopyButton('Copia causale', instructions.reference),
             ),
           );
         }
@@ -516,9 +545,138 @@ export function renderMemberDashboardView({ profile } = {}) {
         instructionsBox.appendChild(
           el('p', {
             className: 'muted small no-margin',
-            textContent: `Please pay ${amountText} (${currency}) in cash or in person to your group administrator. Your admin will mark this payment as Paid once received.`,
+            textContent: `Versa ${amountText} (${currency}) di persona all'amministratore del gruppo. L'amministratore segnerà il pagamento come Pagato una volta ricevuto.`,
           }),
         );
+      } else if (method === 'all') {
+        const optionEntries = [];
+
+        if (instructions.paypalUrl) {
+          const paypalContent = [];
+          const paypalActions = el('div', { className: 'row-wrap' });
+          paypalActions.appendChild(
+            el('a', {
+              href: instructions.paypalUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              className: 'btn btn-primary btn-sm',
+              textContent: 'Paga con PayPal',
+            }),
+          );
+          if (instructions.reference) {
+            paypalActions.appendChild(createCopyButton('Copia causale', instructions.reference));
+          }
+          paypalContent.push(paypalActions);
+          if (instructions.reference) {
+            paypalContent.push(
+              el(
+                'div',
+                { className: 'kv-item' },
+                el('span', { className: 'kv-label', textContent: 'Causale per PayPal' }),
+                el('span', { className: 'kv-value mono', textContent: instructions.reference }),
+              ),
+            );
+          }
+          optionEntries.push({ title: 'PayPal', content: paypalContent });
+        }
+
+        if (instructions.ibanRaw || instructions.ibanFormatted) {
+          const ibanContent = [
+            el(
+              'div',
+              { className: 'kv-item' },
+              el('span', { className: 'kv-label', textContent: 'Intestatario' }),
+              el('span', {
+                className: 'kv-value',
+                textContent: instructions.ibanHolder || '—',
+              }),
+            ),
+            el(
+              'div',
+              { className: 'payment-detail-row' },
+              el(
+                'div',
+                { className: 'kv-item grow' },
+                el('span', { className: 'kv-label', textContent: 'IBAN' }),
+                el('span', {
+                  className: 'kv-value mono',
+                  textContent: instructions.ibanFormatted || '—',
+                }),
+              ),
+              createCopyButton('Copia IBAN', instructions.ibanRaw || instructions.ibanFormatted),
+            ),
+          ];
+          if (instructions.reference) {
+            ibanContent.push(
+              el(
+                'div',
+                { className: 'payment-detail-row' },
+                el(
+                  'div',
+                  { className: 'kv-item grow' },
+                  el('span', { className: 'kv-label', textContent: 'Causale' }),
+                  el('span', {
+                    className: 'kv-value mono',
+                    textContent: instructions.reference,
+                  }),
+                ),
+                createCopyButton('Copia causale', instructions.reference),
+              ),
+            );
+          }
+          optionEntries.push({ title: 'Bonifico bancario (IBAN)', content: ibanContent });
+        }
+
+        const hasDigitalOption = optionEntries.length > 0;
+        optionEntries.push({
+          title: 'Di persona / Contanti',
+          content: [
+            el('p', {
+              className: 'muted small no-margin',
+              textContent: hasDigitalOption
+                ? `Puoi anche versare ${amountText} (${currency}) di persona all'amministratore del gruppo.`
+                : `Versa ${amountText} (${currency}) di persona all'amministratore del gruppo.`,
+            }),
+          ],
+        });
+
+        if (optionEntries.length > 1) {
+          instructionsBox.appendChild(
+            el('p', {
+              className: 'muted small no-margin',
+              textContent: 'Scegli il metodo di pagamento che preferisci tra quelli disponibili:',
+            }),
+          );
+        }
+
+        optionEntries.forEach((entry, index) => {
+          const titleText =
+            optionEntries.length > 1 ? `${index + 1}. ${entry.title}` : entry.title;
+          instructionsBox.appendChild(
+            el(
+              'div',
+              { className: 'payment-option-block stack-sm' },
+              el('span', { className: 'payment-option-title', textContent: titleText }),
+              entry.content,
+            ),
+          );
+        });
+
+        const markBtn = makeMarkPaidButton('btn-primary');
+        if (markBtn) {
+          instructionsBox.appendChild(
+            el(
+              'div',
+              { className: 'stack-sm' },
+              el('div', { className: 'row-wrap' }, markBtn),
+              el('p', {
+                className: 'muted small no-margin',
+                textContent:
+                  "Dopo aver pagato con uno dei metodi sopra indicati, clicca su «Ho pagato» per avvisare l'amministratore.",
+              }),
+            ),
+          );
+        }
       }
 
       children.push(instructionsBox);
@@ -528,11 +686,18 @@ export function renderMemberDashboardView({ profile } = {}) {
   };
 
   const renderEventCard = (ev) => {
+    const participation = evaluateMemberParticipation({
+      event: ev,
+      requirements: ev.requirements,
+      uploadByReqId: ev.uploadByReqId,
+      payment: ev.payment,
+    });
+
     const docsSectionChildren = [
       el(
         'div',
         { className: 'row-between' },
-        el('h3', { className: 'section-subtitle', textContent: 'Documents' }),
+        el('h3', { className: 'section-subtitle', textContent: 'Documenti' }),
         el('span', {
           className: 'muted small',
           textContent: `PDF, JPG, PNG · Max ${formatBytes(CONFIG.MAX_FILE_SIZE_BYTES)}`,
@@ -544,7 +709,7 @@ export function renderMemberDashboardView({ profile } = {}) {
       docsSectionChildren.push(
         el('p', {
           className: 'muted small no-margin',
-          textContent: 'No documents are required for this event.',
+          textContent: 'Nessun documento richiesto per questo evento.',
         }),
       );
     } else {
@@ -570,14 +735,21 @@ export function renderMemberDashboardView({ profile } = {}) {
           el(
             'div',
             { className: 'row-wrap' },
-            ev.is_archived ? statusBadge('Archived', 'neutral') : null,
+            ev.is_archived ? statusBadge('Archiviato', 'neutral') : null,
             renderDeadlineBadge(ev.deadline),
             renderMemberPaymentBadge(ev),
+            renderParticipationBadge(participation),
           ),
         ),
+        ev.event_date
+          ? el('p', {
+              className: 'small event-date-line',
+              textContent: `Data di svolgimento: ${formatEventDate(ev.event_date, ev.event_time)}`,
+            })
+          : null,
         el('p', {
           className: 'muted small event-deadline-line',
-          textContent: `Deadline: ${formatDateTime(ev.deadline)}`,
+          textContent: `Scadenza documenti e pagamento: ${formatDateTime(ev.deadline)}`,
         }),
         ev.description
           ? el('p', { className: 'pre-wrap small muted', textContent: ev.description })
@@ -593,7 +765,7 @@ export function renderMemberDashboardView({ profile } = {}) {
 
     if (loading) {
       listSlot.appendChild(
-        el('div', { className: 'empty-state', textContent: 'Loading your assigned events...' }),
+        el('div', { className: 'empty-state', textContent: 'Caricamento dei tuoi eventi...' }),
       );
       return;
     }
@@ -606,7 +778,7 @@ export function renderMemberDashboardView({ profile } = {}) {
       listSlot.appendChild(
         el('div', {
           className: 'empty-state',
-          textContent: 'You are not assigned to any events yet.',
+          textContent: 'Non sei ancora assegnato ad alcun evento.',
         }),
       );
       return;
@@ -618,7 +790,7 @@ export function renderMemberDashboardView({ profile } = {}) {
         el('div', {
           className: 'empty-state',
           textContent:
-            'No active assigned events. Toggle "Show archived events" above to view past events.',
+            'Nessun evento attivo assegnato. Attiva "Mostra eventi archiviati" in alto per visualizzare gli eventi passati.',
         }),
       );
       return;
@@ -657,7 +829,7 @@ export function renderMemberDashboardView({ profile } = {}) {
       if (isBackendUnavailableError(err)) {
         setStatus(renderPausedBanner(loadEvents));
       } else {
-        setStatus(renderErrorBanner(err?.message || 'Unable to load your events.', loadEvents));
+        setStatus(renderErrorBanner(err?.message || 'Impossibile caricare i tuoi eventi.', loadEvents));
       }
     } finally {
       if (gen !== loadGen) return;
@@ -674,10 +846,10 @@ export function renderMemberDashboardView({ profile } = {}) {
       el(
         'div',
         null,
-        el('h1', { className: 'page-title', textContent: 'My Events' }),
+        el('h1', { className: 'page-title', textContent: 'I miei eventi' }),
         el('p', {
           className: 'muted small',
-          textContent: 'Upload required documents and track payment status for your assigned events.',
+          textContent: 'Carica i documenti richiesti e controlla lo stato dei pagamenti per i tuoi eventi.',
         }),
       ),
       controlsSlot,

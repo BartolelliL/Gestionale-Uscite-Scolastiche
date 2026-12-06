@@ -1,18 +1,39 @@
+import { formatDateTime } from './utils.js';
+
 const FORMULA_INJECTION_RE = /^(?:[\t\r]|[\s]*[=+\-@])/;
 
 const CSV_HEADERS = [
-  'Event',
-  'Member Name',
-  'Member Email',
-  'Method',
-  'Amount',
-  'Currency',
-  'Status',
-  'Member Marked Pending At',
-  'Confirmed At',
-  'Confirmed By',
+  'Evento',
+  'Nome membro',
+  'Email membro',
+  'Metodo',
+  'Importo',
+  'Valuta',
+  'Stato',
+  'Segnalato pagato il',
+  'Confermato il',
+  'Confermato da',
   'Note',
 ];
+
+const METHOD_LABELS = {
+  paypal: 'PayPal',
+  iban: 'IBAN',
+  physical: 'Fisico',
+  all: 'Tutti i metodi',
+};
+
+const STATUS_LABELS = {
+  to_pay: 'Da pagare',
+  pending: 'In attesa',
+  paid: 'Pagato',
+};
+
+function formatCsvTimestamp(raw) {
+  if (!raw) return '';
+  const formatted = formatDateTime(raw);
+  return formatted === '—' ? String(raw) : formatted;
+}
 
 /**
  * Neutralize spreadsheet formula injection by prefixing cells that begin with
@@ -93,7 +114,8 @@ export function buildEventPaymentsCsv(event, rows = []) {
 
   for (const row of list) {
     const payment = row?.payment && typeof row.payment === 'object' ? row.payment : row;
-    const method = payment?.method ?? row?.method ?? event?.payment_method ?? '';
+    const rawMethod = payment?.method ?? row?.method ?? event?.payment_method ?? '';
+    const method = METHOD_LABELS[String(rawMethod).toLowerCase()] ?? rawMethod;
     const amountCents =
       payment?.amount_cents ??
       payment?.amountCents ??
@@ -101,10 +123,14 @@ export function buildEventPaymentsCsv(event, rows = []) {
       row?.amountCents ??
       event?.payment_amount_cents;
     const currency = payment?.currency ?? row?.currency ?? event?.payment_currency ?? '';
-    const status = payment?.status ?? row?.status ?? (event?.payment_enabled ? 'to_pay' : '');
-    const memberMarkedPendingAt =
-      payment?.member_marked_pending_at ?? row?.memberMarkedPendingAt ?? '';
-    const confirmedAt = payment?.marked_at ?? row?.confirmedAt ?? row?.markedAt ?? '';
+    const rawStatus = payment?.status ?? row?.status ?? (event?.payment_enabled ? 'to_pay' : '');
+    const status = STATUS_LABELS[String(rawStatus).toLowerCase()] ?? rawStatus;
+    const memberMarkedPendingAt = formatCsvTimestamp(
+      payment?.member_marked_pending_at ?? row?.memberMarkedPendingAt ?? '',
+    );
+    const confirmedAt = formatCsvTimestamp(
+      payment?.marked_at ?? row?.confirmedAt ?? row?.markedAt ?? '',
+    );
     const confirmedBy =
       row?.confirmedBy ??
       row?.confirmed_by ??
@@ -151,7 +177,7 @@ export function buildPaymentsCsvFilename(event) {
           .replace(/-+$/g, '')
       : '';
 
-  return `${slug || 'event'}-payments.csv`;
+  return `${slug || 'evento'}-pagamenti.csv`;
 }
 
 /**
@@ -161,7 +187,7 @@ export function triggerCsvDownload(filename, csvContent) {
   const safeFilename =
     typeof filename === 'string' && filename.trim()
       ? filename.trim().replace(/[/\\:*?"<>|]+/g, '-')
-      : 'event-payments.csv';
+      : 'evento-pagamenti.csv';
 
   const blob = new Blob([String(csvContent ?? '')], {
     type: 'text/csv;charset=utf-8;',

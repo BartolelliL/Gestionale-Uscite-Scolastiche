@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  normalizePayPalHandle,
   parseAmountToCents,
   validateEventForm,
   validateIban,
@@ -16,6 +17,14 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const MIGRATION_PATH = path.join(
   REPO_ROOT,
   'supabase/migrations/202612050002_events_docs_payments.sql',
+);
+const MIGRATION_EVENT_DATE_ALL_PATH = path.join(
+  REPO_ROOT,
+  'supabase/migrations/202612060001_event_date_and_payment_all.sql',
+);
+const MIGRATION_OPTIONAL_CHANNELS_PATH = path.join(
+  REPO_ROOT,
+  'supabase/migrations/202612060002_optional_payment_channels.sql',
 );
 const API_JS_PATH = path.join(REPO_ROOT, 'docs/js/api.js');
 
@@ -181,6 +190,20 @@ function parseSqlTables(sqlWithoutComments) {
     tables.set(tableName, { rawBody, columns });
   }
 
+  // Also capture columns added by subsequent ALTER TABLE ... ADD COLUMN migrations
+  const alterRe =
+    /ALTER\s+TABLE(?:\s+IF\s+EXISTS)?\s+(?:public\.)?([a-z_][a-z0-9_]*)\s+([\s\S]*?);/gi;
+  for (const match of sqlWithoutComments.matchAll(alterRe)) {
+    const tableName = match[1].toLowerCase();
+    const tableEntry = tables.get(tableName);
+    if (!tableEntry) continue;
+    const alterBody = match[2];
+    const addColRe = /\bADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?\s+"?([a-z_][a-z0-9_]*)"?\s+([^,;]+)/gi;
+    for (const colMatch of alterBody.matchAll(addColRe)) {
+      tableEntry.columns.set(colMatch[1].toLowerCase(), colMatch[0].trim());
+    }
+  }
+
   return tables;
 }
 
@@ -344,11 +367,19 @@ function parseApiColumnReferences(apiSource) {
     constColStrings.set(match[1], match[3]);
   }
 
-  const buildRowMatch = /function\s+buildEventDbRow\s*\([^)]*\)\s*\{\s*return\s*\{/.exec(apiSource);
-  assert.ok(buildRowMatch, 'Could not locate buildEventDbRow in docs/js/api.js');
-  const buildRowObj = extractBalancedJsBlock(
+  const buildRowFnMatch = /function\s+buildEventDbRow\s*\([^)]*\)\s*\{/.exec(apiSource);
+  assert.ok(buildRowFnMatch, 'Could not locate buildEventDbRow in docs/js/api.js');
+  const buildRowFnBody = extractBalancedJsBlock(
     apiSource,
-    buildRowMatch.index + buildRowMatch[0].length - 1,
+    buildRowFnMatch.index + buildRowFnMatch[0].length - 1,
+    '{',
+    '}',
+  );
+  const returnMatch = /\breturn\s*\{/.exec(buildRowFnBody);
+  assert.ok(returnMatch, 'Could not locate return object in buildEventDbRow');
+  const buildRowObj = extractBalancedJsBlock(
+    buildRowFnBody,
+    returnMatch.index + returnMatch[0].length - 1,
     '{',
     '}',
   );
@@ -461,6 +492,8 @@ test('validateEventForm: valid free (no-payment) event with all active members a
     title: '  Spring Training Camp  ',
     description: '  Bring running shoes and water.  ',
     deadline: '2026-06-20T16:30:00Z',
+    eventDate: '2026-06-25',
+    eventTime: '09:30',
     assignedAll: true,
     memberIds: ['member-should-be-cleared'],
     requirements: [],
@@ -468,11 +501,14 @@ test('validateEventForm: valid free (no-payment) event with all active members a
   });
 
   assert.equal(result.ok, true);
+  assert.equal(result.needsEventDateConfirmation, false);
   assert.deepEqual(result.errors, {});
   assert.deepEqual(result.normalized, {
     title: 'Spring Training Camp',
     description: 'Bring running shoes and water.',
     deadline: '2026-06-20T16:30:00.000Z',
+    eventDate: '2026-06-25',
+    eventTime: '09:30:00',
     assignedAll: true,
     memberIds: [],
     requirements: [],
@@ -486,10 +522,11 @@ test('validateEventForm: valid free (no-payment) event with all active members a
     paymentReferencePrefix: null,
   });
 
-  // Also ensure omitted description/requirements and leftover payment inputs are normalized away when !paymentEnabled
+  // Also ensure omitted description/requirements/eventTime and leftover payment inputs are normalized away when !paymentEnabled
   const freeWithLeftovers = validateEventForm({
     title: 'Free Meetup',
     deadline: new Date('2026-07-01T10:00:00.000Z'),
+    eventDate: '2026-07-01',
     assignedAll: true,
     paymentEnabled: false,
     paymentMethod: 'paypal',
@@ -501,6 +538,8 @@ test('validateEventForm: valid free (no-payment) event with all active members a
     paymentReferencePrefix: 'MEET',
   });
   assert.equal(freeWithLeftovers.ok, true);
+  assert.equal(freeWithLeftovers.normalized.eventDate, '2026-07-01');
+  assert.equal(freeWithLeftovers.normalized.eventTime, null);
   assert.equal(freeWithLeftovers.normalized.description, '');
   assert.deepEqual(freeWithLeftovers.normalized.requirements, []);
   assert.equal(freeWithLeftovers.normalized.currency, 'EUR');
@@ -517,6 +556,7 @@ test('validateEventForm: valid PayPal event strips @ handle, parses amount, uppe
     title: 'Summer Retreat',
     description: '',
     deadline: '2026-07-15T12:00:00Z',
+    eventDate: '2026-07-20',
     assignedAll: false,
     memberIds: [' mem-1 ', 'mem-2', 'mem-1', ''],
     requirements: [{ name: 'Signed Waiver', isRequired: true }],
@@ -536,6 +576,8 @@ test('validateEventForm: valid PayPal event strips @ handle, parses amount, uppe
     title: 'Summer Retreat',
     description: '',
     deadline: '2026-07-15T12:00:00.000Z',
+    eventDate: '2026-07-20',
+    eventTime: null,
     assignedAll: false,
     memberIds: ['mem-1', 'mem-2'],
     requirements: [{ id: null, name: 'Signed Waiver', isRequired: true }],
@@ -554,6 +596,7 @@ test('validateEventForm: valid IBAN event validates holder and normalizes mod-97
   const result = validateEventForm({
     title: 'Annual Membership Dues',
     deadline: '2026-08-01T09:00:00Z',
+    eventDate: '2026-08-10',
     assignedAll: true,
     requirements: [],
     paymentEnabled: true,
@@ -580,6 +623,7 @@ test('validateEventForm: valid Physical event converts whole amount to cents and
   const result = validateEventForm({
     title: 'Cash Equipment Fee',
     deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-15',
     assignedAll: true,
     requirements: [],
     paymentEnabled: true,
@@ -603,11 +647,202 @@ test('validateEventForm: valid Physical event converts whole amount to cents and
   assert.equal(result.normalized.paymentReferencePrefix, null);
 });
 
+test('validateEventForm: method "all" supports PayPal+IBAN, PayPal-only, IBAN-only, physical-only, and full paypal.me URLs', () => {
+  // 1. Both PayPal (via full https://paypal.me/ URL) and IBAN provided
+  const both = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    eventTime: '20:30',
+    assignedAll: true,
+    requirements: [],
+    paymentEnabled: true,
+    paymentMethod: 'ALL',
+    amount: '30,50',
+    currency: 'eur',
+    paypalHandle: ' https://paypal.me/tesoriere/ ',
+    ibanHolder: '  Associazione Gruppo  ',
+    iban: ' it60 x054 2811 1010 0000 0123 456 ',
+    paymentReferencePrefix: ' CENA26 ',
+  });
+  assert.equal(both.ok, true);
+  assert.deepEqual(both.errors, {});
+  assert.equal(both.normalized.paymentMethod, 'all');
+  assert.equal(both.normalized.amountCents, 3050);
+  assert.equal(both.normalized.paypalHandle, 'tesoriere');
+  assert.equal(both.normalized.ibanHolder, 'Associazione Gruppo');
+  assert.equal(both.normalized.iban, 'IT60X0542811101000000123456');
+  assert.equal(both.normalized.paymentReferencePrefix, 'CENA26');
+
+  // 2. PayPal-only under method='all' -> IBAN null, prefix kept
+  const paypalOnly = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    paypalHandle: '@tesoriere',
+    ibanHolder: '   ',
+    iban: '',
+    paymentReferencePrefix: ' CENA26 ',
+  });
+  assert.equal(paypalOnly.ok, true);
+  assert.equal(paypalOnly.normalized.paypalHandle, 'tesoriere');
+  assert.equal(paypalOnly.normalized.ibanHolder, null);
+  assert.equal(paypalOnly.normalized.iban, null);
+  assert.equal(paypalOnly.normalized.paymentReferencePrefix, 'CENA26');
+
+  // 3. IBAN-only under method='all' -> PayPal null, prefix kept
+  const ibanOnly = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    paypalHandle: '   ',
+    ibanHolder: 'Associazione Gruppo',
+    iban: 'DE89 3704 0044 0532 0130 00',
+    paymentReferencePrefix: ' CENA26 ',
+  });
+  assert.equal(ibanOnly.ok, true);
+  assert.equal(ibanOnly.normalized.paypalHandle, null);
+  assert.equal(ibanOnly.normalized.ibanHolder, 'Associazione Gruppo');
+  assert.equal(ibanOnly.normalized.iban, 'DE89370400440532013000');
+  assert.equal(ibanOnly.normalized.paymentReferencePrefix, 'CENA26');
+
+  // 4. Neither PayPal nor IBAN (physical-only under 'all') -> both null, prefix cleared to null
+  const neither = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    paypalHandle: '',
+    ibanHolder: '',
+    iban: '',
+    paymentReferencePrefix: 'IGNORED_WHEN_PHYSICAL_ONLY',
+  });
+  assert.equal(neither.ok, true);
+  assert.equal(neither.normalized.paypalHandle, null);
+  assert.equal(neither.normalized.ibanHolder, null);
+  assert.equal(neither.normalized.iban, null);
+  assert.equal(neither.normalized.paymentReferencePrefix, null);
+
+  // 5. Half-filled IBAN fails (holder without IBAN, or IBAN without holder)
+  const holderWithoutIban = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    ibanHolder: 'Associazione Gruppo',
+    iban: '',
+  });
+  assert.equal(holderWithoutIban.ok, false);
+  assert.ok(holderWithoutIban.errors.iban);
+  assert.equal(holderWithoutIban.errors.ibanHolder, undefined);
+
+  const ibanWithoutHolder = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    ibanHolder: '',
+    iban: 'DE89 3704 0044 0532 0130 00',
+  });
+  assert.equal(ibanWithoutHolder.ok, false);
+  assert.ok(ibanWithoutHolder.errors.ibanHolder);
+  assert.equal(ibanWithoutHolder.errors.iban, undefined);
+
+  // 6. Invalid PayPal handle or non-paypal.me URL fails when non-empty
+  const badUrl = validateEventForm({
+    title: 'Cena di gruppo',
+    deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-20',
+    assignedAll: true,
+    paymentEnabled: true,
+    paymentMethod: 'all',
+    amount: '30',
+    paypalHandle: 'https://evil.com/tesoriere',
+  });
+  assert.equal(badUrl.ok, false);
+  assert.ok(badUrl.errors.paypalHandle);
+  assert.equal(normalizePayPalHandle('https://paypal.me/tesoriere/'), 'tesoriere');
+});
+
+test('validateEventForm: validates eventDate, optional eventTime, and requires explicit confirmation when before deadline', () => {
+  const base = {
+    title: 'Evento Test',
+    // 2026-06-20T16:30:00Z = 2026-06-20 18:30 Europe/Rome (CEST)
+    deadline: '2026-06-20T16:30:00Z',
+    eventDate: '2026-06-25',
+    assignedAll: true,
+    paymentEnabled: false,
+  };
+
+  for (const badDate of ['', '   ', null, undefined, '2026-02-30', '20-06-2026', 'not-a-date']) {
+    const res = validateEventForm({ ...base, eventDate: badDate });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.eventDate, `Expected errors.eventDate for ${JSON.stringify(badDate)}`);
+  }
+
+  for (const badTime of ['25:00', '12:60', '9:30', 'noon']) {
+    const res = validateEventForm({ ...base, eventTime: badTime });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.eventTime, `Expected errors.eventTime for ${JSON.stringify(badTime)}`);
+  }
+
+  // Date before deadline without confirmation -> rejected with needsEventDateConfirmation = true
+  const beforeNoConfirm = validateEventForm({ ...base, eventDate: '2026-06-19' });
+  assert.equal(beforeNoConfirm.ok, false);
+  assert.equal(beforeNoConfirm.needsEventDateConfirmation, true);
+  assert.ok(beforeNoConfirm.errors.eventDate);
+
+  // Date before deadline WITH explicit confirmation -> accepted
+  const beforeConfirmed = validateEventForm({
+    ...base,
+    eventDate: '2026-06-19',
+    confirmEventBeforeDeadline: true,
+  });
+  assert.equal(beforeConfirmed.ok, true);
+  assert.equal(beforeConfirmed.needsEventDateConfirmation, false);
+
+  // Same date, NO time -> accepted without confirmation
+  assert.equal(validateEventForm({ ...base, eventDate: '2026-06-20' }).ok, true);
+
+  // Same date, time 18:00 Rome (< 18:30 Rome deadline) -> rejected unless confirmed
+  const sameDayEarlierTime = validateEventForm({
+    ...base,
+    eventDate: '2026-06-20',
+    eventTime: '18:00',
+  });
+  assert.equal(sameDayEarlierTime.ok, false);
+  assert.equal(sameDayEarlierTime.needsEventDateConfirmation, true);
+
+  // Same date, time 19:00 Rome (> 18:30 Rome deadline) -> accepted without confirmation
+  assert.equal(
+    validateEventForm({ ...base, eventDate: '2026-06-20', eventTime: '19:00' }).ok,
+    true,
+  );
+});
+
 test('validateEventForm: rejects invalid title, description, deadline, member assignment, and requirement constraints', () => {
   const baseValid = {
     title: 'Valid Event',
     description: 'Valid description',
     deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-15',
     assignedAll: true,
     requirements: [],
     paymentEnabled: false,
@@ -670,6 +905,7 @@ test('validateEventForm: rejects invalid payment amounts, currencies, PayPal han
   const basePayPal = {
     title: 'Paid Event',
     deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-15',
     assignedAll: true,
     requirements: [],
     paymentEnabled: true,
@@ -704,6 +940,7 @@ test('validateEventForm: rejects invalid payment amounts, currencies, PayPal han
   const baseIban = {
     title: 'IBAN Event',
     deadline: '2026-09-10T18:00:00Z',
+    eventDate: '2026-09-15',
     assignedAll: true,
     requirements: [],
     paymentEnabled: true,
@@ -740,6 +977,7 @@ test('validateEventForm: parses requirements isRequired, is_required, required, 
   const result = validateEventForm({
     title: 'Docs Event',
     deadline: '2026-10-01T12:00:00Z',
+    eventDate: '2026-10-05',
     assignedAll: true,
     paymentEnabled: false,
     requirements: [
@@ -905,10 +1143,49 @@ test('static SQL audit: every function sets search_path = "", avoids pg_catalog 
   );
 });
 
+test('static SQL audit (202612060001): event_date/event_time, method=all constraints/trigger/RLS, search_path, and NOTIFY', () => {
+  const rawSql = fs.readFileSync(MIGRATION_EVENT_DATE_ALL_PATH, 'utf8');
+  const sql = stripSqlComments(rawSql);
+
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+event_date\s+date/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+event_time\s+time/i);
+  assert.match(sql, /events_event_time_requires_date/i);
+  assert.match(sql, /payment_method\s+IN\s*\(\s*'paypal'\s*,\s*'iban'\s*,\s*'physical'\s*,\s*'all'\s*\)/i);
+  assert.match(sql, /method\s+IN\s*\(\s*'paypal'\s*,\s*'iban'\s*,\s*'physical'\s*,\s*'all'\s*\)/i);
+  assert.match(sql, /events_paypal_fields[\s\S]*?NOT\s+IN\s*\(\s*'paypal'\s*,\s*'all'\s*\)/i);
+  assert.match(sql, /events_iban_fields[\s\S]*?NOT\s+IN\s*\(\s*'iban'\s*,\s*'all'\s*\)/i);
+  assert.match(sql, /OLD\.method\s+IN\s*\(\s*'paypal'\s*,\s*'iban'\s*,\s*'all'\s*\)/i);
+  assert.match(sql, /CREATE\s+POLICY\s+payments_update_member[\s\S]*?method\s+IN\s*\(\s*'paypal'\s*,\s*'iban'\s*,\s*'all'\s*\)/i);
+
+  const fnHeaders = extractSqlFunctionHeaders(sql);
+  assert.equal(fnHeaders.length, 1);
+  assert.match(fnHeaders[0].header, /\bSET\s+search_path\s*=\s*''/i);
+  assert.equal(/\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(sql), false);
+  assert.equal(/\bpg_catalog\s*\.\s*(?:COALESCE|NULLIF|GREATEST|LEAST)\b/i.test(sql), false);
+  assert.equal(rawSql.trimEnd().endsWith("NOTIFY pgrst, 'reload schema';"), true);
+});
+
+test('static SQL audit (202612060002): optional PayPal/IBAN channels for method=all, no FORCE RLS, and NOTIFY', () => {
+  const rawSql = fs.readFileSync(MIGRATION_OPTIONAL_CHANNELS_PATH, 'utf8');
+  const sql = stripSqlComments(rawSql);
+
+  assert.match(sql, /DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+events_paypal_fields/i);
+  assert.match(sql, /ADD\s+CONSTRAINT\s+events_paypal_fields[\s\S]*?payment_method\s+IS\s+DISTINCT\s+FROM\s+'paypal'/i);
+  assert.match(sql, /DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+events_iban_fields/i);
+  assert.match(sql, /ADD\s+CONSTRAINT\s+events_iban_fields[\s\S]*?payment_method\s+IS\s+DISTINCT\s+FROM\s+'iban'[\s\S]*?payment_method\s+IS\s+DISTINCT\s+FROM\s+'all'[\s\S]*?payment_iban_holder\s+IS\s+NULL\s+AND\s+payment_iban\s+IS\s+NULL/i);
+
+  assert.equal(/\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(sql), false);
+  assert.equal(/\bpg_catalog\s*\.\s*(?:COALESCE|NULLIF|GREATEST|LEAST)\b/i.test(sql), false);
+  assert.equal(rawSql.trimEnd().endsWith("NOTIFY pgrst, 'reload schema';"), true);
+});
+
 test('static column alignment: all columns queried/inserted/updated in docs/js/api.js exist in SQL schema', () => {
-  const sql = stripSqlComments(fs.readFileSync(MIGRATION_PATH, 'utf8'));
-  const tables = parseSqlTables(sql);
-  const summaryCols = parseAdminStorageSummaryColumns(sql);
+  const combinedSql = [
+    stripSqlComments(fs.readFileSync(MIGRATION_PATH, 'utf8')),
+    stripSqlComments(fs.readFileSync(MIGRATION_EVENT_DATE_ALL_PATH, 'utf8')),
+  ].join('\n');
+  const tables = parseSqlTables(combinedSql);
+  const summaryCols = parseAdminStorageSummaryColumns(combinedSql);
   assert.ok(summaryCols.size >= 2, 'Expected admin_storage_summary return columns');
 
   const apiSource = fs.readFileSync(API_JS_PATH, 'utf8');

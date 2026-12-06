@@ -1,8 +1,8 @@
-import { formatCents, formatIban, normalizeIban } from './utils.js';
+import { formatCents, formatIban, normalizeIban, normalizePayPalHandle } from './utils.js';
 
 const PAYPAL_HANDLE_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
-const VALID_METHODS = new Set(['paypal', 'iban', 'physical']);
+const VALID_METHODS = new Set(['paypal', 'iban', 'physical', 'all']);
 const MAX_REFERENCE_LENGTH = 140;
 
 function collapseWhitespace(value) {
@@ -46,8 +46,7 @@ export function buildPaymentReference(event, memberName) {
  * Returns null if any argument is invalid.
  */
 export function buildPayPalUrl(handle, amountCents, currency = 'EUR') {
-  if (typeof handle !== 'string') return null;
-  const cleanHandle = handle.trim().replace(/^@+/, '');
+  const cleanHandle = normalizePayPalHandle(handle);
   if (!cleanHandle || cleanHandle === '.' || cleanHandle === '..' || !PAYPAL_HANDLE_RE.test(cleanHandle)) {
     return null;
   }
@@ -85,18 +84,23 @@ export function buildPaymentInstructions(event, memberName) {
   const currency = normalizeCurrency(event.payment_currency) || 'EUR';
   const formattedAmount = amountCents !== null ? formatCents(amountCents, currency) : '—';
 
-  const reference = method === 'physical' ? null : buildPaymentReference(event, memberName);
+  const includesPaypal = method === 'paypal' || method === 'all';
+  const includesIban = method === 'iban' || method === 'all';
+  const acceptsPhysical = method === 'physical' || method === 'all';
+
   const paypalUrl =
-    method === 'paypal' && amountCents !== null
+    includesPaypal && amountCents !== null
       ? buildPayPalUrl(event.payment_paypal_handle, amountCents, currency)
       : null;
 
   const ibanHolder =
-    method === 'iban' && typeof event.payment_iban_holder === 'string'
+    includesIban && typeof event.payment_iban_holder === 'string'
       ? event.payment_iban_holder.trim() || null
       : null;
-  const ibanRaw = method === 'iban' ? normalizeIban(event.payment_iban) || null : null;
-  const ibanFormatted = method === 'iban' ? formatIban(event.payment_iban) || null : null;
+  const ibanRaw = includesIban ? normalizeIban(event.payment_iban) || null : null;
+  const ibanFormatted = includesIban ? formatIban(event.payment_iban) || null : null;
+  const hasDigitalChannel = method === 'paypal' || method === 'iban' || Boolean(paypalUrl || ibanRaw);
+  const reference = hasDigitalChannel ? buildPaymentReference(event, memberName) : null;
 
   return {
     method,
@@ -108,5 +112,6 @@ export function buildPaymentInstructions(event, memberName) {
     ibanHolder,
     ibanRaw,
     ibanFormatted,
+    acceptsPhysical,
   };
 }

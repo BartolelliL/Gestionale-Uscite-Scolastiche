@@ -38,7 +38,7 @@ async function handleSignOut() {
     await signOut();
   } catch (err) {
     if (!isBackendUnavailableError(err)) {
-      showToast(err?.message || 'Error while signing out.', 'warning');
+      showToast(err?.message || 'Errore durante la disconnessione.', 'warning');
     }
   } finally {
     state.session = null;
@@ -65,7 +65,7 @@ function renderBlockedState() {
           el('button', {
             type: 'button',
             className: 'btn btn-secondary btn-sm',
-            textContent: 'Sign out',
+            textContent: 'Esci',
             onClick: handleSignOut,
           }),
         ),
@@ -93,7 +93,7 @@ function renderCurrentRoute() {
           'div',
           { className: 'card auth-card stack-sm', role: 'status' },
           el('h1', { className: 'page-title', textContent: CONFIG.APP_NAME }),
-          el('p', { className: 'muted small no-margin', textContent: 'Checking your session...' }),
+          el('p', { className: 'muted small no-margin', textContent: 'Verifica della sessione in corso...' }),
         ),
       ),
     );
@@ -218,7 +218,7 @@ async function applySession(nextSession, { force = false } = {}) {
 
     if (!profile || profile.is_active === false) {
       state.loginError =
-        'This account has been deactivated. Contact your group administrator.';
+        "Questo account è stato disattivato. Contatta l'amministratore del gruppo.";
       state.session = null;
       state.profile = null;
       state.backendUnavailable = false;
@@ -253,7 +253,7 @@ async function applySession(nextSession, { force = false } = {}) {
 
     state.session = null;
     state.profile = null;
-    state.loginError = err?.message || 'Unable to load account profile.';
+    state.loginError = err?.message || 'Impossibile caricare il profilo utente.';
     state.initialized = true;
     renderCurrentRoute();
   }
@@ -268,7 +268,7 @@ async function syncFromSession() {
     if (isBackendUnavailableError(err)) {
       state.backendUnavailable = true;
     } else {
-      state.loginError = err?.message || 'Unable to verify session.';
+      state.loginError = err?.message || 'Impossibile verificare la sessione.';
     }
     renderCurrentRoute();
   }

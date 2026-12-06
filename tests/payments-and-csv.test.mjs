@@ -11,7 +11,7 @@ import {
   escapeCsvField,
   neutralizeCsvCell,
 } from '../docs/js/csv.js';
-import { formatCents } from '../docs/js/utils.js';
+import { formatCents, formatDateTime } from '../docs/js/utils.js';
 
 test('buildPaymentReference uses prefix over title, collapses whitespace, handles fallbacks, and truncates at 140 chars', () => {
   assert.equal(
@@ -106,6 +106,14 @@ test('buildPayPalUrl validates handles, integer cents, and currencies and format
     'https://paypal.me/user_99/1.00CHF',
   );
   assert.equal(
+    buildPayPalUrl('https://paypal.me/alice', 1500, 'EUR'),
+    'https://paypal.me/alice/15.00EUR',
+  );
+  assert.equal(
+    buildPayPalUrl('  paypal.me/@alice/  ', 1500, 'EUR'),
+    'https://paypal.me/alice/15.00EUR',
+  );
+  assert.equal(
     buildPayPalUrl('a'.repeat(64), 100, 'EUR'),
     `https://paypal.me/${'a'.repeat(64)}/1.00EUR`,
   );
@@ -120,6 +128,9 @@ test('buildPayPalUrl validates handles, integer cents, and currencies and format
     'alice/bob',
     'alice\\bob',
     'alice?foo=bar',
+    'https://evil.com/alice',
+    'https://paypal.me/alice/extra',
+    'https://paypal.me/',
     '',
     '   ',
     '@',
@@ -163,7 +174,7 @@ test('buildPayPalUrl validates handles, integer cents, and currencies and format
   }
 });
 
-test('buildPaymentInstructions handles paypal, iban, physical, and disabled/invalid events', () => {
+test('buildPaymentInstructions handles paypal, iban, physical, all, and disabled/invalid events', () => {
   // Disabled, null, or invalid method -> null
   assert.equal(buildPaymentInstructions(null, 'Alice'), null);
   assert.equal(buildPaymentInstructions(undefined, 'Alice'), null);
@@ -207,6 +218,7 @@ test('buildPaymentInstructions handles paypal, iban, physical, and disabled/inva
     ibanHolder: null,
     ibanRaw: null,
     ibanFormatted: null,
+    acceptsPhysical: false,
   });
 
   // PayPal with invalid handle or invalid amount -> paypalUrl is null
@@ -231,6 +243,7 @@ test('buildPaymentInstructions handles paypal, iban, physical, and disabled/inva
     ibanHolder: null,
     ibanRaw: null,
     ibanFormatted: null,
+    acceptsPhysical: false,
   });
 
   const badPaypalHandleResult = buildPaymentInstructions(
@@ -270,6 +283,7 @@ test('buildPaymentInstructions handles paypal, iban, physical, and disabled/inva
     ibanHolder: 'Group Treasurer',
     ibanRaw: 'DE89370400440532013000',
     ibanFormatted: 'DE89 3704 0044 0532 0130 00',
+    acceptsPhysical: false,
   });
 
   const ibanSpacedResult = buildPaymentInstructions(
@@ -295,6 +309,7 @@ test('buildPaymentInstructions handles paypal, iban, physical, and disabled/inva
     ibanHolder: null,
     ibanRaw: 'DE89370400440532013000',
     ibanFormatted: 'DE89 3704 0044 0532 0130 00',
+    acceptsPhysical: false,
   });
 
   // Physical -> reference is null
@@ -319,6 +334,107 @@ test('buildPaymentInstructions handles paypal, iban, physical, and disabled/inva
     ibanHolder: null,
     ibanRaw: null,
     ibanFormatted: null,
+    acceptsPhysical: true,
+  });
+
+  // All methods accepted -> PayPal + IBAN + physical, PayPal-only, IBAN-only, and neither
+  const allMethodsResult = buildPaymentInstructions(
+    {
+      title: 'Gita Estiva',
+      payment_enabled: true,
+      payment_method: ' ALL ',
+      payment_amount_cents: 4500,
+      payment_currency: 'EUR',
+      payment_paypal_handle: '@gruppo.hub',
+      payment_iban_holder: '  Tesoriere Gruppo  ',
+      payment_iban: 'it60 x054 2811 1010 0000 0123 456',
+      payment_reference_prefix: 'GITA26',
+    },
+    'Giulia Bianchi',
+  );
+  assert.deepEqual(allMethodsResult, {
+    method: 'all',
+    amountCents: 4500,
+    currency: 'EUR',
+    formattedAmount: formatCents(4500, 'EUR'),
+    reference: 'GITA26 - Giulia Bianchi',
+    paypalUrl: 'https://paypal.me/gruppo.hub/45.00EUR',
+    ibanHolder: 'Tesoriere Gruppo',
+    ibanRaw: 'IT60X0542811101000000123456',
+    ibanFormatted: 'IT60 X054 2811 1010 0000 0123 456',
+    acceptsPhysical: true,
+  });
+
+  const allPaypalOnly = buildPaymentInstructions(
+    {
+      title: 'Gita Estiva',
+      payment_enabled: true,
+      payment_method: 'all',
+      payment_amount_cents: 4500,
+      payment_currency: 'EUR',
+      payment_paypal_handle: 'https://paypal.me/gruppo.hub/',
+    },
+    'Giulia Bianchi',
+  );
+  assert.deepEqual(allPaypalOnly, {
+    method: 'all',
+    amountCents: 4500,
+    currency: 'EUR',
+    formattedAmount: formatCents(4500, 'EUR'),
+    reference: 'Gita Estiva - Giulia Bianchi',
+    paypalUrl: 'https://paypal.me/gruppo.hub/45.00EUR',
+    ibanHolder: null,
+    ibanRaw: null,
+    ibanFormatted: null,
+    acceptsPhysical: true,
+  });
+
+  const allIbanOnly = buildPaymentInstructions(
+    {
+      title: 'Gita Estiva',
+      payment_enabled: true,
+      payment_method: 'all',
+      payment_amount_cents: 4500,
+      payment_currency: 'EUR',
+      payment_iban_holder: 'Tesoriere Gruppo',
+      payment_iban: 'DE89370400440532013000',
+    },
+    'Giulia Bianchi',
+  );
+  assert.deepEqual(allIbanOnly, {
+    method: 'all',
+    amountCents: 4500,
+    currency: 'EUR',
+    formattedAmount: formatCents(4500, 'EUR'),
+    reference: 'Gita Estiva - Giulia Bianchi',
+    paypalUrl: null,
+    ibanHolder: 'Tesoriere Gruppo',
+    ibanRaw: 'DE89370400440532013000',
+    ibanFormatted: 'DE89 3704 0044 0532 0130 00',
+    acceptsPhysical: true,
+  });
+
+  const allNeitherDigital = buildPaymentInstructions(
+    {
+      title: 'Gita Estiva',
+      payment_enabled: true,
+      payment_method: 'all',
+      payment_amount_cents: 4500,
+      payment_currency: 'EUR',
+    },
+    'Giulia Bianchi',
+  );
+  assert.deepEqual(allNeitherDigital, {
+    method: 'all',
+    amountCents: 4500,
+    currency: 'EUR',
+    formattedAmount: formatCents(4500, 'EUR'),
+    reference: null,
+    paypalUrl: null,
+    ibanHolder: null,
+    ibanRaw: null,
+    ibanFormatted: null,
+    acceptsPhysical: true,
   });
 });
 
@@ -440,68 +556,80 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
   assert.equal(lines.length, 5);
 
   const expectedHeader = [
-    'Event',
-    'Member Name',
-    'Member Email',
-    'Method',
-    'Amount',
-    'Currency',
-    'Status',
-    'Member Marked Pending At',
-    'Confirmed At',
-    'Confirmed By',
+    'Evento',
+    'Nome membro',
+    'Email membro',
+    'Metodo',
+    'Importo',
+    'Valuta',
+    'Stato',
+    'Segnalato pagato il',
+    'Confermato il',
+    'Confermato da',
     'Note',
   ].join(',');
   assert.equal(lines[0], expectedHeader);
 
+  const pendingAtAlice = escapeCsvField(formatDateTime('2026-12-01T09:00:00Z'));
+  const pendingAtBob = escapeCsvField(formatDateTime('2026-12-01T10:00:00Z'));
+  const confirmedAtBob = escapeCsvField(formatDateTime('2026-12-02T12:00:00Z'));
+
   // Deterministic sort order: '+Alice' ('+' = U+002B < 'b'), then 'bob' (a@example.com), then 'Bob' (z@example.com), then 'charlie'
   assert.equal(
     lines[1],
-    `"'=CMD(""calc"")",'+Alice,alice@example.com,physical,0.05,EUR,pending,2026-12-01T09:00:00Z,,,'	Cash at desk`,
+    `"'=CMD(""calc"")",'+Alice,alice@example.com,Fisico,0.05,EUR,In attesa,${pendingAtAlice},,,'\tCash at desk`,
   );
   assert.equal(
     lines[2],
-    `"'=CMD(""calc"")",bob,a@example.com,iban,0.00,EUR,to_pay,,,,'-1+1`,
+    `"'=CMD(""calc"")",bob,a@example.com,IBAN,0.00,EUR,Da pagare,,,,'-1+1`,
   );
   assert.equal(
     lines[3],
-    `"'=CMD(""calc"")",Bob,z@example.com,paypal,25.50,USD,paid,2026-12-01T10:00:00Z,2026-12-02T12:00:00Z,'@admin,"Paid, ""on time""\nConfirmed"`,
+    `"'=CMD(""calc"")",Bob,z@example.com,PayPal,25.50,USD,Pagato,${pendingAtBob},${confirmedAtBob},'@admin,"Paid, ""on time""\nConfirmed"`,
   );
   assert.equal(
     lines[4],
-    `"'=CMD(""calc"")",charlie,charlie@example.com,iban,15.00,EUR,to_pay,,,,'   =1+1`,
+    `"'=CMD(""calc"")",charlie,charlie@example.com,IBAN,15.00,EUR,Da pagare,,,,'   =1+1`,
   );
 
   // Empty rows fallback
   const emptyCsv = buildEventPaymentsCsv({ title: 'Empty' }, []);
   assert.equal(emptyCsv, `\uFEFF${expectedHeader}`);
+
+  // 'all' payment method exports Italian label 'Tutti i metodi'
+  const allCsv = buildEventPaymentsCsv(
+    { title: 'Gita', payment_enabled: true, payment_method: 'all', payment_amount_cents: 2000, payment_currency: 'EUR' },
+    [{ memberId: 'm-9', memberName: 'Luca', memberEmail: 'luca@example.com', status: 'pending' }],
+  );
+  const allLines = allCsv.slice(1).split('\r\n');
+  assert.equal(allLines[1], 'Gita,Luca,luca@example.com,Tutti i metodi,20.00,EUR,In attesa,,,,');
 });
 
-test('buildPaymentsCsvFilename slugifies accents/spaces/punctuation and falls back to event-payments.csv', () => {
+test('buildPaymentsCsvFilename slugifies accents/spaces/punctuation and falls back to evento-pagamenti.csv', () => {
   assert.equal(
     buildPaymentsCsvFilename({ title: "Summer Camp 2026 — Côte d'Azur!" }),
-    'summer-camp-2026-cote-d-azur-payments.csv',
+    'summer-camp-2026-cote-d-azur-pagamenti.csv',
   );
   assert.equal(
     buildPaymentsCsvFilename({ title: '  Àccénts & Punctuation: €100 / #1  ' }),
-    'accents-punctuation-100-1-payments.csv',
+    'accents-punctuation-100-1-pagamenti.csv',
   );
   assert.equal(
     buildPaymentsCsvFilename('Spring   Trip'),
-    'spring-trip-payments.csv',
+    'spring-trip-pagamenti.csv',
   );
 
   const longFilename = buildPaymentsCsvFilename({ title: `${'word-'.repeat(25)}end` });
-  assert.equal(longFilename.endsWith('-payments.csv'), true);
-  assert.equal(longFilename.includes('--payments.csv'), false);
-  const slugPart = longFilename.slice(0, -'-payments.csv'.length);
+  assert.equal(longFilename.endsWith('-pagamenti.csv'), true);
+  assert.equal(longFilename.includes('--pagamenti.csv'), false);
+  const slugPart = longFilename.slice(0, -'-pagamenti.csv'.length);
   assert.equal(slugPart.length <= 80, true);
   assert.equal(slugPart.endsWith('-'), false);
 
-  assert.equal(buildPaymentsCsvFilename({ title: '' }), 'event-payments.csv');
-  assert.equal(buildPaymentsCsvFilename({ title: '   ' }), 'event-payments.csv');
-  assert.equal(buildPaymentsCsvFilename({ title: '!!! --- ???' }), 'event-payments.csv');
-  assert.equal(buildPaymentsCsvFilename({}), 'event-payments.csv');
-  assert.equal(buildPaymentsCsvFilename(null), 'event-payments.csv');
-  assert.equal(buildPaymentsCsvFilename(undefined), 'event-payments.csv');
+  assert.equal(buildPaymentsCsvFilename({ title: '' }), 'evento-pagamenti.csv');
+  assert.equal(buildPaymentsCsvFilename({ title: '   ' }), 'evento-pagamenti.csv');
+  assert.equal(buildPaymentsCsvFilename({ title: '!!! --- ???' }), 'evento-pagamenti.csv');
+  assert.equal(buildPaymentsCsvFilename({}), 'evento-pagamenti.csv');
+  assert.equal(buildPaymentsCsvFilename(null), 'evento-pagamenti.csv');
+  assert.equal(buildPaymentsCsvFilename(undefined), 'evento-pagamenti.csv');
 });

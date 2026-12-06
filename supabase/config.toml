@@ -1,2 +1,5 @@
 [functions.admin-members]
 verify_jwt = false
+
+[functions.send-event-emails]
+verify_jwt = false

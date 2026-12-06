@@ -942,6 +942,12 @@ progress.progress-danger::-moz-progress-bar {
   color: var(--accent);
 }
 
+.event-date-line {
+  margin-bottom: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+
 .event-deadline-line,
 .event-desc-preview {
   margin-bottom: 0;
@@ -1209,6 +1215,21 @@ progress.progress-danger::-moz-progress-bar {
   max-width: 100%;
 }
 
+.payment-option-block {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 0.65rem 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.payment-option-title {
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
 /* Admin Event Detail Stats, Filters & Review Cards */
 .stats-strip {
   display: grid;
@@ -1334,6 +1355,100 @@ progress.progress-danger::-moz-progress-bar {
   flex-shrink: 0;
   align-items: center;
   max-width: 100%;
+}
+
+/* Automatic Event Emails Editor, Preview & Logs */
+.email-config-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  padding: 0.875rem 1rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.email-body-textarea {
+  font-family: inherit;
+  min-height: 150px;
+}
+
+.email-placeholders-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 0.5rem 0.75rem;
+}
+
+.email-placeholders-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.email-placeholder-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.65rem;
+}
+
+.placeholder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 0.75rem;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.placeholder-chip:hover:not(:disabled) {
+  background: var(--border);
+}
+
+.placeholder-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.email-preview-block {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  padding: 0.75rem;
+}
+
+.email-preview-subject {
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.email-preview-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.email-log-list {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.email-log-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  padding: 0.65rem 0.75rem;
+  min-width: 0;
 }
 
 @media (min-width: 640px) {

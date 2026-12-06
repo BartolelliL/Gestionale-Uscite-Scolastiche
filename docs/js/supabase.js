@@ -10,7 +10,7 @@ let client = null;
 export function getSupabase() {
   if (!isConfigReady(CONFIG)) {
     throw new Error(
-      'Group Hub is not configured yet. Set SUPABASE_URL and SUPABASE_PUBLIC_KEY in docs/config.js.',
+      'Group Hub non è ancora configurato. Imposta SUPABASE_URL e SUPABASE_PUBLIC_KEY in docs/config.js.',
     );
   }
 

@@ -8,12 +8,17 @@ import {
   deadlineState,
   formatBytes,
   formatCents,
+  formatDateTime,
+  formatEventDate,
   formatIban,
   isBackendUnavailableError,
   isConfigReady,
+  isEventDateBeforeDeadline,
   normalizeIban,
   parseAmountToCents,
+  romeDateTimeLocalToUtcIso,
   sanitizeHref,
+  utcIsoToRomeDateTimeLocal,
   validateEmail,
   validateIban,
 } from '../docs/js/utils.js';
@@ -119,6 +124,9 @@ test('sanitizeHref allows safe URLs/paths and blocks dangerous schemes and contr
     'DATA:image/svg+xml,<svg onload=alert(1)>',
     'vbscript:msgbox(1)',
     '//evil.example.com/phish',
+    '/\\evil.example.com/phish',
+    '/\\/evil.example.com/phish',
+    '\\\\evil.example.com/phish',
     '',
     '   ',
     null,
@@ -223,15 +231,15 @@ test('formatBytes formats byte sizes cleanly across units', () => {
   assert.equal(formatBytes(1024 ** 3), '1 GB');
 });
 
-test('formatCents formats integer cents and falls back safely on invalid inputs', () => {
-  const expectedEur = new Intl.NumberFormat(undefined, {
+test('formatCents formats integer cents in it-IT locale and falls back safely on invalid inputs', () => {
+  const expectedEur = new Intl.NumberFormat('it-IT', {
     style: 'currency',
     currency: 'EUR',
   }).format(12.5);
   assert.equal(formatCents(1250, 'EUR'), expectedEur);
   assert.equal(formatCents(1250, 'invalid'), expectedEur);
 
-  const expectedUsd = new Intl.NumberFormat(undefined, {
+  const expectedUsd = new Intl.NumberFormat('it-IT', {
     style: 'currency',
     currency: 'USD',
   }).format(0);
@@ -240,6 +248,67 @@ test('formatCents formats integer cents and falls back safely on invalid inputs'
   assert.equal(formatCents(NaN), '—');
   assert.equal(formatCents('not-a-number'), '—');
   assert.equal(formatCents(undefined), '—');
+});
+
+test('Europe/Rome datetime conversions and Italian formatters handle winter CET (+01:00) and summer CEST (+02:00)', () => {
+  // Winter CET (+01:00)
+  assert.equal(utcIsoToRomeDateTimeLocal('2026-01-15T10:30:00.000Z'), '2026-01-15T11:30');
+  assert.equal(romeDateTimeLocalToUtcIso('2026-01-15T11:30'), '2026-01-15T10:30:00.000Z');
+
+  // Summer CEST (+02:00)
+  assert.equal(utcIsoToRomeDateTimeLocal('2026-07-15T10:30:00.000Z'), '2026-07-15T12:30');
+  assert.equal(romeDateTimeLocalToUtcIso('2026-07-15T12:30'), '2026-07-15T10:30:00.000Z');
+
+  // Midnight rollover across UTC -> Rome
+  assert.equal(utcIsoToRomeDateTimeLocal('2026-07-15T22:30:00.000Z'), '2026-07-16T00:30');
+  assert.equal(romeDateTimeLocalToUtcIso('2026-07-16T00:30'), '2026-07-15T22:30:00.000Z');
+
+  // Explicit timezone input passes through normalized to UTC ISO
+  assert.equal(romeDateTimeLocalToUtcIso('2026-07-15T12:30:00+02:00'), '2026-07-15T10:30:00.000Z');
+  assert.equal(romeDateTimeLocalToUtcIso('2026-07-15T10:30:00Z'), '2026-07-15T10:30:00.000Z');
+
+  // Empty/invalid values
+  assert.equal(utcIsoToRomeDateTimeLocal(''), '');
+  assert.equal(utcIsoToRomeDateTimeLocal('not-a-date'), '');
+  assert.equal(romeDateTimeLocalToUtcIso(''), '');
+  assert.equal(romeDateTimeLocalToUtcIso('not-a-date'), 'not-a-date');
+
+  // Italian formatting in Europe/Rome
+  const expectedWinter = new Intl.DateTimeFormat('it-IT', {
+    timeZone: 'Europe/Rome',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date('2026-01-15T10:30:00.000Z'));
+  assert.equal(formatDateTime('2026-01-15T10:30:00.000Z'), expectedWinter);
+  assert.equal(formatDateTime(''), '—');
+  assert.equal(formatDateTime('invalid'), '—');
+
+  // formatEventDate with and without optional time
+  const expectedEventDay = new Intl.DateTimeFormat('it-IT', {
+    timeZone: 'Europe/Rome',
+    dateStyle: 'medium',
+  }).format(new Date(Date.UTC(2026, 6, 20, 12, 0, 0)));
+  assert.equal(formatEventDate('2026-07-20'), expectedEventDay);
+  assert.equal(formatEventDate('2026-07-20', '09:30:00'), `${expectedEventDay}, 09:30`);
+  assert.equal(formatEventDate('2026-07-20', '18:45'), `${expectedEventDay}, 18:45`);
+  assert.equal(formatEventDate('2026-02-30'), '—');
+  assert.equal(formatEventDate(''), '—');
+  assert.equal(formatEventDate(null), '—');
+
+  // isEventDateBeforeDeadline across Europe/Rome CET/CEST and date-only vs timed
+  assert.equal(isEventDateBeforeDeadline('2026-06-19', null, '2026-06-20T16:30:00.000Z'), true);
+  assert.equal(isEventDateBeforeDeadline('2026-06-20', null, '2026-06-20T16:30:00.000Z'), false);
+  assert.equal(isEventDateBeforeDeadline('2026-06-21', null, '2026-06-20T16:30:00.000Z'), false);
+  // 2026-06-20T16:30:00Z = 18:30 Rome (CEST)
+  assert.equal(isEventDateBeforeDeadline('2026-06-20', '18:29', '2026-06-20T16:30:00.000Z'), true);
+  assert.equal(isEventDateBeforeDeadline('2026-06-20', '18:30', '2026-06-20T16:30:00.000Z'), false);
+  assert.equal(isEventDateBeforeDeadline('2026-06-20', '19:00', '2026-06-20T16:30:00.000Z'), false);
+  // 2026-01-15T10:30:00Z = 11:30 Rome (CET)
+  assert.equal(isEventDateBeforeDeadline('2026-01-15', '11:00', '2026-01-15T10:30:00.000Z'), true);
+  assert.equal(isEventDateBeforeDeadline('2026-01-15', '12:00', '2026-01-15T10:30:00.000Z'), false);
+  // UTC rollover: 2026-07-15T22:30:00Z = 2026-07-16 00:30 Rome
+  assert.equal(isEventDateBeforeDeadline('2026-07-15', null, '2026-07-15T22:30:00.000Z'), true);
+  assert.equal(isEventDateBeforeDeadline('2026-07-16', null, '2026-07-15T22:30:00.000Z'), false);
 });
 
 test('parseAmountToCents parses decimal strings/numbers and rejects invalid amounts', () => {

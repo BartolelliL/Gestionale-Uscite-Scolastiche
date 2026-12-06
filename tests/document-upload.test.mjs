@@ -217,6 +217,19 @@ function parseSqlTables(sqlWithoutComments) {
     tables.set(tableName, { rawBody, columns, tableConstraints });
   }
 
+  const alterRe =
+    /ALTER\s+TABLE(?:\s+IF\s+EXISTS)?\s+(?:public\.)?([a-z_][a-z0-9_]*)\s+([\s\S]*?);/gi;
+  for (const match of sqlWithoutComments.matchAll(alterRe)) {
+    const tableName = match[1].toLowerCase();
+    const tableEntry = tables.get(tableName);
+    if (!tableEntry) continue;
+    const alterBody = match[2];
+    const addColRe = /\bADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?\s+"?([a-z_][a-z0-9_]*)"?\s+([^,;]+)/gi;
+    for (const colMatch of alterBody.matchAll(addColRe)) {
+      tableEntry.columns.set(colMatch[1].toLowerCase(), colMatch[0].trim());
+    }
+  }
+
   return tables;
 }
 
@@ -510,7 +523,7 @@ test('validateUploadFile: enforces exact 10 MB boundary (10485760 passes, 104857
   );
   assert.equal(oneByteOver.ok, false);
   assert.equal(oneByteOver.ext, null);
-  assert.match(oneByteOver.error, /exceeds the maximum allowed size/i);
+  assert.match(oneByteOver.error, /supera la dimensione massima consentita/i);
 
   for (const invalidSize of [0, -1, NaN, Infinity]) {
     const res = validateUploadFile(
@@ -577,7 +590,7 @@ test('validateUploadFile: rejects disallowed and empty MIME types', () => {
     );
     assert.equal(res.ok, false, `Expected disallowed MIME to fail: ${String(tc.type)}`);
     assert.equal(res.ext, null);
-    assert.match(res.error, /unsupported file type/i);
+    assert.match(res.error, /tipo di file non supportato/i);
   }
 });
 
@@ -607,7 +620,7 @@ test('validateUploadFile: rejects extension/MIME mismatches and missing extensio
       `Expected mismatch/missing-ext failure for ${tc.name} claiming ${tc.type}`,
     );
     assert.equal(res.ext, null);
-    assert.match(res.error, /extension does not match/i);
+    assert.match(res.error, /estensione del file non corrisponde/i);
   }
 });
 
@@ -844,8 +857,14 @@ test('static alignment: CONFIG and docs/js/api.js Milestone C queries match Migr
   assert.equal(CONFIG.SIGNED_URL_TTL_SECONDS, 90);
   assert.deepEqual(CONFIG.ALLOWED_MIME_TYPES, ['application/pdf', 'image/jpeg', 'image/png']);
 
-  const sql002 = stripSqlComments(fs.readFileSync(MIGRATION_002_PATH, 'utf8'));
-  const tables002 = parseSqlTables(sql002);
+  const migrationsDir = path.join(REPO_ROOT, 'supabase/migrations');
+  const allMigrationSql = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort()
+    .map((f) => stripSqlComments(fs.readFileSync(path.join(migrationsDir, f), 'utf8')))
+    .join('\n');
+  const tables002 = parseSqlTables(allMigrationSql);
   const apiSource = fs.readFileSync(API_JS_PATH, 'utf8');
   const constColStrings = extractApiConstStrings(apiSource);
 
@@ -1244,7 +1263,7 @@ test('api.js createDocumentSignedUrl, reviewDocumentUpload, deleteDocumentUpload
       },
     },
     async ({ createDocumentSignedUrl, deleteDocumentUpload, listMemberEvents, reviewDocumentUpload }) => {
-      await assert.rejects(() => createDocumentSignedUrl('   '), /file path is required/i);
+      await assert.rejects(() => createDocumentSignedUrl('   '), /percorso del documento obbligatorio/i);
       const signedUrl = await createDocumentSignedUrl(samplePath);
       assert.match(signedUrl, /^https:\/\//);
 
@@ -1254,7 +1273,7 @@ test('api.js createDocumentSignedUrl, reviewDocumentUpload, deleteDocumentUpload
       );
       await assert.rejects(
         () => reviewDocumentUpload({ uploadId: 'u-1', status: 'rejected', reviewNote: 'x'.repeat(1001) }),
-        /1000 characters/i,
+        /1000 caratteri/i,
       );
       const reviewed = await reviewDocumentUpload({
         uploadId: 'u-1',

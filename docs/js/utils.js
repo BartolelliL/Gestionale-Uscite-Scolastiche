@@ -37,7 +37,7 @@ export function sanitizeHref(raw) {
   if (
     trimmed.startsWith('#') ||
     trimmed.startsWith('./') ||
-    (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+    (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\'))
   ) {
     return trimmed;
   }
@@ -282,17 +282,172 @@ export function isBackendUnavailableError(err) {
   return false;
 }
 
+const DEFAULT_LOCALE = 'it-IT';
+const DEFAULT_TIME_ZONE = 'Europe/Rome';
+
+function getRomeDateParts(date) {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: DEFAULT_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = {};
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type !== 'literal') {
+      parts[part.type] = part.value;
+    }
+  }
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour === '24' ? '00' : parts.hour,
+    minute: parts.minute,
+    second: parts.second,
+  };
+}
+
+export function utcIsoToRomeDateTimeLocal(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const p = getRomeDateParts(date);
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+}
+
+export function romeDateTimeLocalToUtcIso(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+
+  // Already includes explicit timezone (Z or +/-HH:MM)
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const parsed = new Date(text);
+    return Number.isNaN(parsed.getTime()) ? text : parsed.toISOString();
+  }
+
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) return text;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] || 0);
+
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  let guessUtcMs = targetWallMs;
+
+  for (let i = 0; i < 2; i += 1) {
+    const p = getRomeDateParts(new Date(guessUtcMs));
+    const observedWallMs = Date.UTC(
+      Number(p.year),
+      Number(p.month) - 1,
+      Number(p.day),
+      Number(p.hour),
+      Number(p.minute),
+      Number(p.second),
+    );
+    const offsetMs = observedWallMs - guessUtcMs;
+    guessUtcMs = targetWallMs - offsetMs;
+  }
+
+  const resolved = new Date(guessUtcMs);
+  return Number.isNaN(resolved.getTime()) ? text : resolved.toISOString();
+}
+
+function parseDateOnly(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const anchor = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (
+    Number.isNaN(anchor.getTime()) ||
+    anchor.getUTCFullYear() !== year ||
+    anchor.getUTCMonth() !== month - 1 ||
+    anchor.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { isoDate: trimmed, year, month, day, anchor };
+}
+
+function parseTimeOnly(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/);
+  if (!match) return null;
+  const hh = match[1];
+  const mm = match[2];
+  const ss = match[3] || '00';
+  return { hhmm: `${hh}:${mm}`, normalized: `${hh}:${mm}:${ss}` };
+}
+
+export function isEventDateBeforeDeadline(eventDate, eventTime, deadlineIso) {
+  const parsedDate = parseDateOnly(eventDate);
+  if (!parsedDate || !deadlineIso) return false;
+  const deadlineDate = new Date(deadlineIso);
+  if (Number.isNaN(deadlineDate.getTime())) return false;
+
+  const hasTime = typeof eventTime === 'string' && eventTime.trim().length > 0;
+  if (hasTime) {
+    const parsedTime = parseTimeOnly(eventTime);
+    if (!parsedTime) return false;
+    const eventUtcIso = romeDateTimeLocalToUtcIso(`${parsedDate.isoDate}T${parsedTime.hhmm}`);
+    const eventDateObj = new Date(eventUtcIso);
+    if (Number.isNaN(eventDateObj.getTime())) return false;
+    return eventDateObj.getTime() < deadlineDate.getTime();
+  }
+
+  const deadlineRomeDate = utcIsoToRomeDateTimeLocal(deadlineDate.toISOString()).slice(0, 10);
+  return Boolean(deadlineRomeDate && parsedDate.isoDate < deadlineRomeDate);
+}
+
+export function formatEventDate(eventDate, eventTime = null) {
+  const parsedDate = parseDateOnly(eventDate);
+  if (!parsedDate) return '—';
+  const { year, month, day, anchor } = parsedDate;
+
+  let datePart;
+  try {
+    datePart = new Intl.DateTimeFormat(DEFAULT_LOCALE, {
+      timeZone: DEFAULT_TIME_ZONE,
+      dateStyle: 'medium',
+    }).format(anchor);
+  } catch {
+    datePart = `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${year}`;
+  }
+
+  if (typeof eventTime === 'string' && eventTime.trim()) {
+    const parsedTime = parseTimeOnly(eventTime);
+    if (parsedTime) {
+      return `${datePart}, ${parsedTime.hhmm}`;
+    }
+  }
+  return datePart;
+}
+
 export function formatDateTime(iso) {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';
   try {
-    return new Intl.DateTimeFormat(undefined, {
+    return new Intl.DateTimeFormat(DEFAULT_LOCALE, {
+      timeZone: DEFAULT_TIME_ZONE,
       dateStyle: 'medium',
       timeStyle: 'short',
     }).format(date);
   } catch {
-    return date.toLocaleString();
+    return date.toLocaleString(DEFAULT_LOCALE);
   }
 }
 
@@ -338,7 +493,7 @@ export function formatCents(cents, currency = 'EUR') {
       : 'EUR';
 
   try {
-    return new Intl.NumberFormat(undefined, {
+    return new Intl.NumberFormat(DEFAULT_LOCALE, {
       style: 'currency',
       currency: code,
     }).format(n / 100);
@@ -367,6 +522,16 @@ export function parseAmountToCents(raw) {
   const [wholePart, fracPart = ''] = normalized.split('.');
   const cents = Number(wholePart) * 100 + Number(fracPart.padEnd(2, '0'));
   return Number.isSafeInteger(cents) ? cents : null;
+}
+
+export function normalizePayPalHandle(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?paypal\.me\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/^@+/, '')
+    .trim();
 }
 
 export function normalizeIban(raw) {
@@ -410,17 +575,17 @@ export function validateUploadFile(
   allowedMimes = ['application/pdf', 'image/jpeg', 'image/png'],
 ) {
   if (!file || typeof file !== 'object') {
-    return { ok: false, error: 'Please select a file.', ext: null };
+    return { ok: false, error: 'Seleziona un file.', ext: null };
   }
 
   const size = Number(file.size);
   if (!Number.isFinite(size) || size <= 0) {
-    return { ok: false, error: 'File cannot be empty.', ext: null };
+    return { ok: false, error: 'Il file non può essere vuoto.', ext: null };
   }
   if (size > maxBytes) {
     return {
       ok: false,
-      error: `File exceeds the maximum allowed size of ${formatBytes(maxBytes)}.`,
+      error: `Il file supera la dimensione massima consentita di ${formatBytes(maxBytes)}.`,
       ext: null,
     };
   }
@@ -430,7 +595,7 @@ export function validateUploadFile(
   if (!mime || !allowedSet.has(mime) || !MIME_TO_EXT[mime]) {
     return {
       ok: false,
-      error: 'Unsupported file type. Allowed formats: PDF, JPG, PNG.',
+      error: 'Tipo di file non supportato. Formati consentiti: PDF, JPG, PNG.',
       ext: null,
     };
   }
@@ -444,7 +609,7 @@ export function validateUploadFile(
   if (!fileExt || !mimeInfo.allowedExts.includes(fileExt)) {
     return {
       ok: false,
-      error: 'Filename extension does not match the file MIME type.',
+      error: "L'estensione del file non corrisponde al tipo MIME rilevato.",
       ext: null,
     };
   }
@@ -490,19 +655,19 @@ export function validateEventForm(payload) {
 
   const title = typeof data.title === 'string' ? data.title.trim() : '';
   if (!title) {
-    errors.title = 'Event title is required.';
+    errors.title = "Il titolo dell'evento è obbligatorio.";
   } else if (title.length > 160) {
-    errors.title = 'Event title must be 160 characters or fewer.';
+    errors.title = "Il titolo dell'evento non può superare 160 caratteri.";
   }
 
   let description = '';
   if (data.description !== undefined && data.description !== null) {
     if (typeof data.description !== 'string') {
-      errors.description = 'Description must be text.';
+      errors.description = 'La descrizione deve essere testo.';
     } else {
       description = data.description.trim();
       if (description.length > 4000) {
-        errors.description = 'Description must be 4000 characters or fewer.';
+        errors.description = 'La descrizione non può superare 4000 caratteri.';
       }
     }
   }
@@ -515,14 +680,63 @@ export function validateEventForm(payload) {
         ? data.deadline.toISOString()
         : '';
   if (!rawDeadline) {
-    errors.deadline = 'Deadline date and time is required.';
+    errors.deadline = 'La data e ora di scadenza sono obbligatorie.';
   } else {
     const parsed = new Date(rawDeadline);
     if (Number.isNaN(parsed.getTime())) {
-      errors.deadline = 'Enter a valid deadline date and time.';
+      errors.deadline = 'Inserisci una data e ora di scadenza valide.';
     } else {
       deadline = parsed.toISOString();
     }
+  }
+
+  let eventDate = null;
+  const rawEventDate =
+    typeof data.eventDate === 'string'
+      ? data.eventDate.trim()
+      : typeof data.event_date === 'string'
+        ? data.event_date.trim()
+        : '';
+  if (!rawEventDate) {
+    errors.eventDate = 'La data di svolgimento è obbligatoria.';
+  } else {
+    const parsedEventDate = parseDateOnly(rawEventDate);
+    if (!parsedEventDate) {
+      errors.eventDate = 'Inserisci una data di svolgimento valida.';
+    } else {
+      eventDate = parsedEventDate.isoDate;
+    }
+  }
+
+  let eventTime = null;
+  const rawEventTime =
+    typeof data.eventTime === 'string'
+      ? data.eventTime.trim()
+      : typeof data.event_time === 'string'
+        ? data.event_time.trim()
+        : '';
+  if (rawEventTime) {
+    const parsedEventTime = parseTimeOnly(rawEventTime);
+    if (!parsedEventTime) {
+      errors.eventTime = 'Inserisci un orario di svolgimento valido (HH:MM).';
+    } else {
+      eventTime = parsedEventTime.normalized;
+    }
+  }
+
+  const eventBeforeDeadline = Boolean(
+    eventDate &&
+      deadline &&
+      !errors.eventDate &&
+      !errors.eventTime &&
+      !errors.deadline &&
+      isEventDateBeforeDeadline(eventDate, eventTime, deadline),
+  );
+  const confirmEventBeforeDeadline = Boolean(data.confirmEventBeforeDeadline);
+  const needsEventDateConfirmation = eventBeforeDeadline && !confirmEventBeforeDeadline;
+  if (needsEventDateConfirmation) {
+    errors.eventDate =
+      'La data di svolgimento è precedente alla scadenza. Conferma esplicitamente per procedere.';
   }
 
   const assignedAll = Boolean(data.assignedAll);
@@ -537,13 +751,13 @@ export function validateEventForm(payload) {
     }
   }
   if (!assignedAll && memberIds.length === 0) {
-    errors.memberIds = 'Assign the event to all active members or select at least one member.';
+    errors.memberIds = "Assegna l'evento a tutti i membri attivi oppure seleziona almeno un membro.";
   }
 
   const requirements = [];
   if (data.requirements !== undefined && data.requirements !== null) {
     if (!Array.isArray(data.requirements)) {
-      errors.requirements = 'Document requirements must be a list.';
+      errors.requirements = 'I documenti richiesti devono essere una lista.';
     } else {
       for (const req of data.requirements) {
         const name =
@@ -557,11 +771,11 @@ export function validateEventForm(payload) {
                   ? req.title.trim()
                   : '';
         if (!name) {
-          errors.requirements = 'Each document requirement must have a name.';
+          errors.requirements = 'Ogni documento richiesto deve avere un nome.';
           break;
         }
         if (name.length > 160) {
-          errors.requirements = 'Requirement names must be 160 characters or fewer.';
+          errors.requirements = 'Il nome di ogni documento non può superare 160 caratteri.';
           break;
         }
         const rawRequired = req?.is_required ?? req?.isRequired;
@@ -588,8 +802,9 @@ export function validateEventForm(payload) {
   if (paymentEnabled) {
     const rawMethod =
       typeof data.paymentMethod === 'string' ? data.paymentMethod.trim().toLowerCase() : '';
-    if (!['paypal', 'iban', 'physical'].includes(rawMethod)) {
-      errors.paymentMethod = 'Select a valid payment method (PayPal, IBAN, or Physical).';
+    if (!['paypal', 'iban', 'physical', 'all'].includes(rawMethod)) {
+      errors.paymentMethod =
+        'Seleziona un metodo di pagamento valido (PayPal, IBAN, Fisico o Tutti i metodi).';
     } else {
       paymentMethod = rawMethod;
     }
@@ -601,7 +816,7 @@ export function validateEventForm(payload) {
     }
 
     if (amountCents === null || amountCents <= 0 || amountCents > 2147483647) {
-      errors.amount = 'Enter a valid payment amount greater than 0.';
+      errors.amount = 'Inserisci un importo valido maggiore di 0.';
     }
 
     const rawCurrencyText =
@@ -612,47 +827,65 @@ export function validateEventForm(payload) {
           : String(data.currency).trim();
     const rawCurrency = rawCurrencyText ? rawCurrencyText.toUpperCase() : 'EUR';
     if (!/^[A-Z]{3}$/.test(rawCurrency)) {
-      errors.currency = 'Currency must be a 3-letter code (e.g. EUR).';
+      errors.currency = 'La valuta deve essere un codice di 3 lettere (es. EUR).';
     } else {
       currency = rawCurrency;
     }
 
+    const rawPaypalInput = typeof data.paypalHandle === 'string' ? data.paypalHandle.trim() : '';
+    const normPaypal = normalizePayPalHandle(rawPaypalInput);
+    const isValidPaypalHandle =
+      Boolean(normPaypal) &&
+      normPaypal !== '.' &&
+      normPaypal !== '..' &&
+      /^[A-Za-z0-9._-]{1,64}$/.test(normPaypal);
+
     if (paymentMethod === 'paypal') {
-      const rawHandle =
-        typeof data.paypalHandle === 'string'
-          ? data.paypalHandle.trim().replace(/^@+/, '')
-          : '';
-      if (!rawHandle || !/^[A-Za-z0-9._-]{1,64}$/.test(rawHandle)) {
-        errors.paypalHandle = 'Enter a valid PayPal.me handle.';
+      if (!isValidPaypalHandle) {
+        errors.paypalHandle = 'Inserisci un nome utente o link PayPal.me valido.';
       } else {
-        paypalHandle = rawHandle;
+        paypalHandle = normPaypal;
       }
-    } else if (paymentMethod === 'iban') {
-      const rawHolder = typeof data.ibanHolder === 'string' ? data.ibanHolder.trim() : '';
+    } else if (paymentMethod === 'all') {
+      if (rawPaypalInput) {
+        if (!isValidPaypalHandle) {
+          errors.paypalHandle = 'Inserisci un nome utente o link PayPal.me valido.';
+        } else {
+          paypalHandle = normPaypal;
+        }
+      }
+    }
+
+    const rawHolder = typeof data.ibanHolder === 'string' ? data.ibanHolder.trim() : '';
+    const normIban = normalizeIban(data.iban);
+    if (paymentMethod === 'iban' || (paymentMethod === 'all' && (rawHolder || normIban))) {
       if (!rawHolder) {
-        errors.ibanHolder = 'Enter the account holder name.';
+        errors.ibanHolder = "Inserisci il nome dell'intestatario del conto.";
       } else if (rawHolder.length > 140) {
-        errors.ibanHolder = 'Account holder name must be 140 characters or fewer.';
+        errors.ibanHolder = "Il nome dell'intestatario non può superare 140 caratteri.";
       } else {
         ibanHolder = rawHolder;
       }
 
-      const normIban = normalizeIban(data.iban);
       if (!validateIban(normIban)) {
-        errors.iban = 'Enter a valid IBAN.';
+        errors.iban = 'Inserisci un IBAN valido.';
       } else {
         iban = normIban;
       }
     }
 
-    if (paymentMethod === 'paypal' || paymentMethod === 'iban') {
+    if (
+      paymentMethod === 'paypal' ||
+      paymentMethod === 'iban' ||
+      (paymentMethod === 'all' && Boolean(paypalHandle || iban))
+    ) {
       const rawPrefix =
         typeof data.paymentReferencePrefix === 'string'
           ? data.paymentReferencePrefix.trim()
           : '';
       if (rawPrefix.length > 80) {
         errors.paymentReferencePrefix =
-          'Payment reference prefix must be 80 characters or fewer.';
+          'Il prefisso della causale non può superare 80 caratteri.';
       } else {
         paymentReferencePrefix = rawPrefix || null;
       }
@@ -662,10 +895,13 @@ export function validateEventForm(payload) {
   return {
     ok: Object.keys(errors).length === 0,
     errors,
+    needsEventDateConfirmation,
     normalized: {
       title,
       description,
       deadline,
+      eventDate,
+      eventTime,
       assignedAll,
       memberIds: assignedAll ? [] : memberIds,
       requirements,

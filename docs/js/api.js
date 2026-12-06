@@ -1,15 +1,26 @@
 import { CONFIG } from '../config.js';
+import {
+  DEFAULT_FOLLOWUP_OFFSET_HOURS,
+  computeRealignedSendAt,
+} from './email-templates.js';
+import { isDocumentSatisfied } from './participation.js';
 import { getSupabase } from './supabase.js';
 import { buildStoragePath, normalizeEmail, validateEventForm, validateUploadFile } from './utils.js';
 
 const EVENT_COLS =
-  'id, title, description, deadline, payment_enabled, payment_method, payment_amount_cents, payment_currency, payment_paypal_handle, payment_iban_holder, payment_iban, payment_reference_prefix, is_archived, created_by, created_at, updated_at';
+  'id, title, description, deadline, event_date, event_time, payment_enabled, payment_method, payment_amount_cents, payment_currency, payment_paypal_handle, payment_iban_holder, payment_iban, payment_reference_prefix, is_archived, created_by, created_at, updated_at';
 const EVENT_MEMBER_COLS = 'event_id, member_id, assigned_at';
 const DOC_REQUIREMENT_COLS = 'id, event_id, name, is_required, sort_order, created_at';
 const DOC_UPLOAD_COLS =
   'id, requirement_id, event_id, member_id, file_path, file_name, mime_type, file_size_bytes, status, review_note, reviewed_by, reviewed_at, uploaded_at, updated_at';
 const PAYMENT_COLS =
   'id, event_id, member_id, method, amount_cents, currency, status, member_marked_pending_at, marked_by, marked_at, note, created_at, updated_at';
+const EVENT_EMAIL_COLS =
+  'id, event_id, email_type, enabled, send_at, status, subject, body_text, body_unconfirmed_text, sent_at, sending_started_at, last_error, retry_count, next_retry_at, created_at, updated_at';
+const EVENT_EMAIL_LOG_COLS =
+  'id, event_email_id, event_id, member_id, email_type, recipient_email, recipient_name, participation_status, status, is_manual_resend, attempt_number, error_message, sent_at, created_at';
+
+export const GMAIL_DAILY_SAFE_LIMIT = 450;
 
 export async function signIn(email, password) {
   const supabase = getSupabase();
@@ -55,10 +66,46 @@ export async function listMembers() {
   return data ?? [];
 }
 
+function mapServerMessage(raw, fallback) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return fallback;
+  if (/already exists|already been registered|duplicate key/i.test(text)) {
+    return 'Esiste già un membro registrato con questa email.';
+  }
+  if (/member not found/i.test(text)) {
+    return 'Membro non trovato.';
+  }
+  if (/forbidden.*admin/i.test(text) || /target account is not a member/i.test(text)) {
+    return 'Operazione non consentita su questo account.';
+  }
+  if (/approved or paper-delivered documents cannot be modified/i.test(text)) {
+    return 'I documenti approvati o consegnati in forma cartacea non possono essere modificati.';
+  }
+  if (/approved documents cannot be modified/i.test(text)) {
+    return 'I documenti già approvati non possono essere modificati.';
+  }
+  if (/only admin can mark documents as paper delivered/i.test(text)) {
+    return "Solo l'amministratore può segnare un documento come consegnato in forma cartacea.";
+  }
+  if (/forbidden payment status transition/i.test(text)) {
+    return 'Cambio di stato del pagamento non consentito.';
+  }
+  if (/sent emails cannot be modified/i.test(text)) {
+    return 'Le email già inviate non possono più essere modificate.';
+  }
+  if (/email is currently being sent/i.test(text)) {
+    return 'Invio in corso per questa email: attendi il completamento prima di modificarla.';
+  }
+  if (/only backend sender can set sending or sent status/i.test(text)) {
+    return "Lo stato dell'invio può essere aggiornato solo dal server.";
+  }
+  return text;
+}
+
 export async function callAdminMembers(action, payload = {}) {
   const session = await getSession();
   if (!session?.access_token) {
-    const err = new Error('Your session has expired. Please sign in again.');
+    const err = new Error('La sessione è scaduta. Effettua nuovamente l’accesso.');
     err.status = 401;
     throw err;
   }
@@ -88,12 +135,62 @@ export async function callAdminMembers(action, payload = {}) {
   }
 
   if (!response.ok) {
-    const message =
+    const rawMessage =
       data?.error_description ||
       data?.error ||
       data?.message ||
       data?.msg ||
-      `Request failed (HTTP ${response.status}).`;
+      '';
+    const message = mapServerMessage(rawMessage, `Richiesta non riuscita (HTTP ${response.status}).`);
+    const err = new Error(message);
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+
+  return data ?? {};
+}
+
+export async function callSendEventEmails(action, payload = {}) {
+  const session = await getSession();
+  if (!session?.access_token) {
+    const err = new Error('La sessione è scaduta. Effettua nuovamente l’accesso.');
+    err.status = 401;
+    throw err;
+  }
+
+  const baseUrl = CONFIG.SUPABASE_URL.trim().replace(/\/+$/, '');
+  const response = await fetch(`${baseUrl}/functions/v1/send-event-emails`, {
+    method: 'POST',
+    headers: {
+      apikey: CONFIG.SUPABASE_PUBLIC_KEY.trim(),
+      Authorization: `Bearer ${session.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      ...payload,
+      action,
+    }),
+  });
+
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!response.ok) {
+    const rawMessage =
+      data?.error_description ||
+      data?.error ||
+      data?.message ||
+      data?.msg ||
+      '';
+    const message = mapServerMessage(rawMessage, `Richiesta email non riuscita (HTTP ${response.status}).`);
     const err = new Error(message);
     err.status = response.status;
     err.data = data;
@@ -150,8 +247,12 @@ export async function listAdminEvents() {
     }
 
     let pendingReviewCount = 0;
+    let satisfiedUploadsCount = 0;
+    let paperDeliveredCount = 0;
     for (const upload of uploads) {
       if (upload.status === 'uploaded') pendingReviewCount += 1;
+      if (upload.status === 'paper_delivered') paperDeliveredCount += 1;
+      if (isDocumentSatisfied(upload)) satisfiedUploadsCount += 1;
     }
 
     let paidCount = 0;
@@ -174,6 +275,8 @@ export async function listAdminEvents() {
       reqCount: reqs.length,
       requiredCount,
       uploadsCount: uploads.length,
+      satisfiedUploadsCount,
+      paperDeliveredCount,
       pendingReviewCount,
       paidCount,
       pendingPaymentCount,
@@ -185,12 +288,24 @@ export async function listAdminEvents() {
 export async function getAdminEventDetail(eventId) {
   const cleanId = typeof eventId === 'string' ? eventId.trim() : '';
   if (!cleanId) {
-    throw new Error('Event ID is required.');
+    throw new Error("ID dell'evento obbligatorio.");
   }
 
   const supabase = getSupabase();
 
-  const [eventRes, eventMembersRes, reqsRes, uploadsRes, paymentsRes, members] = await Promise.all([
+  const since24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  const [
+    eventRes,
+    eventMembersRes,
+    reqsRes,
+    uploadsRes,
+    paymentsRes,
+    members,
+    eventEmailsRes,
+    emailLogsRes,
+    quotaRes,
+  ] = await Promise.all([
     supabase.from('events').select(EVENT_COLS).eq('id', cleanId).maybeSingle(),
     supabase.from('event_members').select(EVENT_MEMBER_COLS).eq('event_id', cleanId),
     supabase
@@ -202,6 +317,18 @@ export async function getAdminEventDetail(eventId) {
     supabase.from('document_uploads').select(DOC_UPLOAD_COLS).eq('event_id', cleanId),
     supabase.from('payments').select(PAYMENT_COLS).eq('event_id', cleanId),
     listMembers(),
+    supabase.from('event_emails').select(EVENT_EMAIL_COLS).eq('event_id', cleanId),
+    supabase
+      .from('event_email_logs')
+      .select(EVENT_EMAIL_LOG_COLS)
+      .eq('event_id', cleanId)
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabase
+      .from('event_email_logs')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'sent')
+      .gte('sent_at', since24hIso),
   ]);
 
   if (eventRes.error) throw eventRes.error;
@@ -209,6 +336,9 @@ export async function getAdminEventDetail(eventId) {
   if (reqsRes.error) throw reqsRes.error;
   if (uploadsRes.error) throw uploadsRes.error;
   if (paymentsRes.error) throw paymentsRes.error;
+  if (eventEmailsRes.error) throw eventEmailsRes.error;
+  if (emailLogsRes.error) throw emailLogsRes.error;
+  if (quotaRes.error) throw quotaRes.error;
 
   if (!eventRes.data) {
     return null;
@@ -221,27 +351,35 @@ export async function getAdminEventDetail(eventId) {
     uploads: uploadsRes.data ?? [],
     payments: paymentsRes.data ?? [],
     members,
+    eventEmails: eventEmailsRes.data ?? [],
+    emailLogs: emailLogsRes.data ?? [],
+    sentLast24hCount: Number.isInteger(quotaRes.count) ? quotaRes.count : 0,
   };
 }
 
 function buildEventDbRow(norm) {
+  const usesPaypal = norm.paymentEnabled && (norm.paymentMethod === 'paypal' || norm.paymentMethod === 'all');
+  const usesIban = norm.paymentEnabled && (norm.paymentMethod === 'iban' || norm.paymentMethod === 'all');
+  const usesReference =
+    norm.paymentEnabled &&
+    (norm.paymentMethod === 'paypal' ||
+      norm.paymentMethod === 'iban' ||
+      (norm.paymentMethod === 'all' && Boolean(norm.paypalHandle || norm.iban)));
+
   return {
     title: norm.title,
     description: norm.description,
     deadline: norm.deadline,
+    event_date: norm.eventDate,
+    event_time: norm.eventTime,
     payment_enabled: norm.paymentEnabled,
     payment_method: norm.paymentEnabled ? norm.paymentMethod : null,
     payment_amount_cents: norm.paymentEnabled ? norm.amountCents : null,
     payment_currency: norm.paymentEnabled ? norm.currency : 'EUR',
-    payment_paypal_handle:
-      norm.paymentEnabled && norm.paymentMethod === 'paypal' ? norm.paypalHandle : null,
-    payment_iban_holder:
-      norm.paymentEnabled && norm.paymentMethod === 'iban' ? norm.ibanHolder : null,
-    payment_iban: norm.paymentEnabled && norm.paymentMethod === 'iban' ? norm.iban : null,
-    payment_reference_prefix:
-      norm.paymentEnabled && (norm.paymentMethod === 'paypal' || norm.paymentMethod === 'iban')
-        ? norm.paymentReferencePrefix
-        : null,
+    payment_paypal_handle: usesPaypal ? norm.paypalHandle : null,
+    payment_iban_holder: usesIban ? norm.ibanHolder : null,
+    payment_iban: usesIban ? norm.iban : null,
+    payment_reference_prefix: usesReference ? norm.paymentReferencePrefix : null,
   };
 }
 
@@ -249,9 +387,10 @@ export async function saveEvent(payload) {
   const validation = validateEventForm(payload);
   if (!validation.ok) {
     const firstError =
-      Object.values(validation.errors)[0] || 'Please check the event form fields.';
+      Object.values(validation.errors)[0] || "Controlla i campi del modulo dell'evento.";
     const err = new Error(firstError);
     err.validationErrors = validation.errors;
+    err.needsEventDateConfirmation = Boolean(validation.needsEventDateConfirmation);
     throw err;
   }
 
@@ -312,7 +451,46 @@ export async function saveEvent(payload) {
       throw childErr;
     }
 
-    return savedEvent;
+    const sendCreationEmailNow = payload?.sendCreationEmailNow !== false;
+    const { data: creationEmailRow } = await supabase
+      .from('event_emails')
+      .select(EVENT_EMAIL_COLS)
+      .eq('event_id', savedEvent.id)
+      .eq('email_type', 'creation')
+      .maybeSingle();
+
+    let creationEmailResult = null;
+    let creationEmailWarning = null;
+
+    if (creationEmailRow) {
+      if (!sendCreationEmailNow) {
+        const { error: disableErr } = await supabase
+          .from('event_emails')
+          .update({ enabled: false })
+          .eq('id', creationEmailRow.id);
+        if (disableErr) {
+          creationEmailWarning =
+            "Evento creato, ma non è stato possibile disattivare l'email di creazione automatica.";
+        }
+      } else {
+        try {
+          const sendRes = await callSendEventEmails('send_now', {
+            event_email_id: creationEmailRow.id,
+          });
+          creationEmailResult = sendRes?.result ?? sendRes ?? null;
+        } catch (emailErr) {
+          creationEmailWarning = `Evento creato, ma l'invio immediato dell'email di creazione non è riuscito: ${
+            emailErr?.message || 'verifica la configurazione SMTP nella guida'
+          }`;
+        }
+      }
+    }
+
+    return {
+      ...savedEvent,
+      creationEmailResult,
+      creationEmailWarning,
+    };
   }
 
   const { data: savedEvent, error: updateError } = await supabase
@@ -426,13 +604,142 @@ export async function saveEvent(payload) {
     if (insReqsErr) throw insReqsErr;
   }
 
+  if (
+    payload?.realignScheduledEmails === true &&
+    payload?.previousDeadline &&
+    savedEvent?.deadline
+  ) {
+    await realignScheduledEventEmails(eventId, {
+      oldDeadline: payload.previousDeadline,
+      newDeadline: savedEvent.deadline,
+    });
+  }
+
   return savedEvent;
+}
+
+export async function updateEventEmail(emailId, updates = {}) {
+  const cleanId = typeof emailId === 'string' ? emailId.trim() : '';
+  if (!cleanId) {
+    throw new Error("ID dell'email obbligatorio.");
+  }
+
+  const subject = typeof updates.subject === 'string' ? updates.subject.trim() : '';
+  if (!subject || subject.length > 200) {
+    throw new Error("L'oggetto dell'email deve contenere tra 1 e 200 caratteri.");
+  }
+
+  const bodyText = typeof updates.body_text === 'string' ? updates.body_text.trim() : '';
+  if (!bodyText || bodyText.length > 10000) {
+    throw new Error("Il testo dell'email deve contenere tra 1 e 10000 caratteri.");
+  }
+
+  const hasVariants = updates.email_type === 'deadline' || updates.email_type === 'followup';
+  let bodyUnconfirmedText = null;
+  if (hasVariants) {
+    bodyUnconfirmedText =
+      typeof updates.body_unconfirmed_text === 'string'
+        ? updates.body_unconfirmed_text.trim()
+        : '';
+    if (!bodyUnconfirmedText || bodyUnconfirmedText.length > 10000) {
+      throw new Error(
+        'Il testo per i membri "Non confermato" deve contenere tra 1 e 10000 caratteri.',
+      );
+    }
+  }
+
+  const sendAtDate = new Date(updates.send_at);
+  if (!updates.send_at || Number.isNaN(sendAtDate.getTime())) {
+    throw new Error("Data e ora di invio programmato dell'email non valide.");
+  }
+
+  const patch = {
+    enabled: Boolean(updates.enabled),
+    send_at: sendAtDate.toISOString(),
+    subject,
+    body_text: bodyText,
+    body_unconfirmed_text: hasVariants ? bodyUnconfirmedText : null,
+  };
+
+  if (updates.currentStatus === 'failed') {
+    patch.status = 'scheduled';
+    patch.retry_count = 0;
+    patch.last_error = null;
+    patch.next_retry_at = null;
+  }
+
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('event_emails')
+    .update(patch)
+    .eq('id', cleanId)
+    .select(EVENT_EMAIL_COLS)
+    .single();
+
+  if (error) {
+    throw new Error(
+      mapServerMessage(error.message, "Impossibile aggiornare le impostazioni dell'email."),
+    );
+  }
+  return data;
+}
+
+export async function realignScheduledEventEmails(eventId, { oldDeadline, newDeadline } = {}) {
+  const cleanId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!cleanId || !newDeadline) return [];
+
+  const supabase = getSupabase();
+  const { data: rows, error } = await supabase
+    .from('event_emails')
+    .select(EVENT_EMAIL_COLS)
+    .eq('event_id', cleanId)
+    .in('email_type', ['deadline', 'followup'])
+    .in('status', ['scheduled', 'failed']);
+
+  if (error) throw error;
+  if (!rows || rows.length === 0) return [];
+
+  const newDeadlineMs = new Date(newDeadline).getTime();
+  if (!Number.isFinite(newDeadlineMs)) return [];
+
+  const updatedRows = await Promise.all(
+    rows.map(async (row) => {
+      const shiftedIso =
+        computeRealignedSendAt({
+          oldDeadlineIso: oldDeadline,
+          newDeadlineIso: newDeadline,
+          currentSendAtIso: row.send_at,
+        }) ||
+        new Date(
+          newDeadlineMs +
+            (row.email_type === 'followup' ? DEFAULT_FOLLOWUP_OFFSET_HOURS * 3600 * 1000 : 0),
+        ).toISOString();
+
+      const patch = {
+        send_at: shiftedIso,
+        ...(row.status === 'failed'
+          ? { status: 'scheduled', retry_count: 0, last_error: null, next_retry_at: null }
+          : {}),
+      };
+
+      const { data: updated, error: updErr } = await supabase
+        .from('event_emails')
+        .update(patch)
+        .eq('id', row.id)
+        .select(EVENT_EMAIL_COLS)
+        .single();
+      if (updErr) throw updErr;
+      return updated;
+    }),
+  );
+
+  return updatedRows;
 }
 
 export async function setEventArchived(eventId, isArchived) {
   const cleanId = typeof eventId === 'string' ? eventId.trim() : '';
   if (!cleanId) {
-    throw new Error('Event ID is required.');
+    throw new Error("ID dell'evento obbligatorio.");
   }
   const supabase = getSupabase();
   const { data, error } = await supabase
@@ -463,7 +770,7 @@ export async function getAdminStorageSummary() {
 export async function listMemberEvents(memberId) {
   const cleanMemberId = typeof memberId === 'string' ? memberId.trim() : '';
   if (!cleanMemberId) {
-    throw new Error('Member ID is required.');
+    throw new Error('ID del membro obbligatorio.');
   }
 
   const supabase = getSupabase();
@@ -549,14 +856,14 @@ export async function uploadMemberDocument({
     CONFIG.ALLOWED_MIME_TYPES,
   );
   if (!validation.ok) {
-    throw new Error(validation.error || 'Please select a valid PDF, JPG, or PNG file.');
+    throw new Error(validation.error || 'Seleziona un file PDF, JPG o PNG valido.');
   }
 
   const mimeType = file.type.trim().toLowerCase();
   const rawName = typeof file.name === 'string' ? file.name.trim() : '';
   const fileName =
-    (rawName || `document.${validation.ext}`).slice(0, 255).trim() ||
-    `document.${validation.ext}`;
+    (rawName || `documento.${validation.ext}`).slice(0, 255).trim() ||
+    `documento.${validation.ext}`;
 
   const newPath = buildStoragePath(
     cleanEventId,
@@ -621,7 +928,7 @@ export async function uploadMemberDocument({
 export async function createDocumentSignedUrl(filePath) {
   const cleanPath = typeof filePath === 'string' ? filePath.trim() : '';
   if (!cleanPath) {
-    throw new Error('Document file path is required.');
+    throw new Error('Percorso del documento obbligatorio.');
   }
 
   const supabase = getSupabase();
@@ -631,23 +938,91 @@ export async function createDocumentSignedUrl(filePath) {
 
   if (error) throw error;
   if (!data?.signedUrl) {
-    throw new Error('Could not generate a temporary download link.');
+    throw new Error('Impossibile generare il link temporaneo di download.');
   }
   return data.signedUrl;
+}
+
+export async function markDocumentPaperDelivered({
+  eventId,
+  memberId,
+  requirementId,
+  reviewNote = '',
+  previousFilePath = null,
+} = {}) {
+  const cleanEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  const cleanMemberId = typeof memberId === 'string' ? memberId.trim() : '';
+  const cleanRequirementId = typeof requirementId === 'string' ? requirementId.trim() : '';
+  if (!cleanEventId || !cleanMemberId || !cleanRequirementId) {
+    throw new Error('Evento, membro e documento richiesto sono obbligatori.');
+  }
+
+  const trimmedNote = typeof reviewNote === 'string' ? reviewNote.trim() : '';
+  if (trimmedNote.length > 1000) {
+    throw new Error('La nota di revisione non può superare 1000 caratteri.');
+  }
+
+  const supabase = getSupabase();
+  const { data: savedUpload, error: upsertError } = await supabase
+    .from('document_uploads')
+    .upsert(
+      {
+        event_id: cleanEventId,
+        requirement_id: cleanRequirementId,
+        member_id: cleanMemberId,
+        file_path: null,
+        file_name: null,
+        mime_type: null,
+        file_size_bytes: null,
+        status: 'paper_delivered',
+        review_note: trimmedNote || null,
+      },
+      { onConflict: 'requirement_id,member_id' },
+    )
+    .select(DOC_UPLOAD_COLS)
+    .single();
+
+  if (upsertError) throw upsertError;
+
+  const cleanPreviousPath = typeof previousFilePath === 'string' ? previousFilePath.trim() : '';
+  if (cleanPreviousPath) {
+    try {
+      await supabase.storage.from(CONFIG.STORAGE_BUCKET).remove([cleanPreviousPath]);
+    } catch {
+      // Best-effort cleanup of replaced digital file so storage quota isn't wasted.
+    }
+  }
+
+  return savedUpload;
+}
+
+export async function removePaperDeliveredDocument({ uploadId } = {}) {
+  const cleanUploadId = typeof uploadId === 'string' ? uploadId.trim() : '';
+  if (!cleanUploadId) {
+    throw new Error('ID del caricamento obbligatorio.');
+  }
+
+  const supabase = getSupabase();
+  const { error } = await supabase
+    .from('document_uploads')
+    .delete()
+    .eq('id', cleanUploadId)
+    .eq('status', 'paper_delivered');
+  if (error) throw error;
 }
 
 export async function reviewDocumentUpload({ uploadId, status, reviewNote = '' } = {}) {
   const cleanUploadId = typeof uploadId === 'string' ? uploadId.trim() : '';
   if (!cleanUploadId) {
-    throw new Error('Upload ID is required.');
+    throw new Error('ID del caricamento obbligatorio.');
   }
   if (status !== 'approved' && status !== 'rejected') {
-    throw new Error("Review status must be 'approved' or 'rejected'.");
+    throw new Error("Lo stato della revisione deve essere 'approved' o 'rejected'.");
   }
 
   const trimmedNote = typeof reviewNote === 'string' ? reviewNote.trim() : '';
   if (trimmedNote.length > 1000) {
-    throw new Error('Review note must be 1000 characters or fewer.');
+    throw new Error('La nota di revisione non può superare 1000 caratteri.');
   }
 
   const supabase = getSupabase();
@@ -676,7 +1051,7 @@ function isStorageNotFoundError(err) {
 export async function deleteDocumentUpload({ uploadId, filePath = '' } = {}) {
   const cleanUploadId = typeof uploadId === 'string' ? uploadId.trim() : '';
   if (!cleanUploadId) {
-    throw new Error('Upload ID is required.');
+    throw new Error('ID del caricamento obbligatorio.');
   }
 
   const supabase = getSupabase();
@@ -703,7 +1078,7 @@ const VALID_PAYMENT_STATUSES = new Set(['to_pay', 'pending', 'paid']);
 export async function markPaymentPendingByMember(paymentId) {
   const cleanPaymentId = typeof paymentId === 'string' ? paymentId.trim() : '';
   if (!cleanPaymentId) {
-    throw new Error('Payment ID is required.');
+    throw new Error('ID del pagamento obbligatorio.');
   }
 
   const supabase = getSupabase();
@@ -721,22 +1096,22 @@ export async function markPaymentPendingByMember(paymentId) {
 export async function updatePaymentStatusByAdmin(paymentId, { status, note } = {}) {
   const cleanPaymentId = typeof paymentId === 'string' ? paymentId.trim() : '';
   if (!cleanPaymentId) {
-    throw new Error('Payment ID is required.');
+    throw new Error('ID del pagamento obbligatorio.');
   }
 
   const cleanStatus = typeof status === 'string' ? status.trim() : '';
   if (!VALID_PAYMENT_STATUSES.has(cleanStatus)) {
-    throw new Error("Payment status must be 'to_pay', 'pending', or 'paid'.");
+    throw new Error("Lo stato del pagamento deve essere 'to_pay', 'pending' o 'paid'.");
   }
 
   let trimmedNote = '';
   if (note !== undefined && note !== null) {
     if (typeof note !== 'string') {
-      throw new Error('Payment note must be text.');
+      throw new Error('La nota del pagamento deve essere testo.');
     }
     trimmedNote = note.trim();
     if (trimmedNote.length > 500) {
-      throw new Error('Payment note must be 500 characters or fewer.');
+      throw new Error('La nota del pagamento non può superare 500 caratteri.');
     }
   }
 

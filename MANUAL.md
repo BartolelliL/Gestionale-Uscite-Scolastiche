@@ -1,54 +1,58 @@
-# Group Hub — Manual Setup & Operations Guide
+# Group Hub — Guida manuale di configurazione e gestione
 
-This guide covers every manual step you perform outside the codebase: configuring Supabase, applying migrations, creating the single Admin account, deploying the `admin-members` Edge Function, configuring `docs/config.js`, publishing to GitHub Pages (with optional custom domain), verifying live RLS isolation, and handling break-glass Admin password changes or 7-day free-tier pauses.
+Questa guida descrive tutti i passaggi manuali esterni al codice: configurazione di Supabase, esecuzione delle 7 migrazioni SQL, creazione dell'unico account Amministratore, deploy delle Edge Function `admin-members` e `send-event-emails`, configurazione di `docs/config.js`, pubblicazione su GitHub Pages (con eventuale dominio personalizzato), verifica live dell'isolamento RLS, configurazione email Gmail SMTP / scheduler `pg_cron` / keep-alive anti-pausa, cambio password di emergenza dell'Amministratore e gestione della pausa di 7 giorni.
 
 ---
 
-## Step 0 (Completed / Repeatable): Create Supabase Project & Verify Live Credential Lock
+## Passo 0 (Completato / Ripetibile): Creare il progetto Supabase e verificare il blocco credenziali live
 
-This gate verifies that Supabase allows triggers on `auth.users` and `auth.one_time_tokens` and rejects member self-service password changes, email changes, and password recovery calls directly at the Auth API.
+Questa verifica dimostra che Supabase consente i trigger su `auth.users` e `auth.one_time_tokens` e respinge direttamente sulle API Auth qualsiasi tentativo dei membri di modificare password o email oppure avviare il recupero password.
 
-1. **Create a free Supabase account and project**
-   - Go to [supabase.com](https://supabase.com/) and create a Free-tier project (**$0/month**, no credit card required).
-   - Pick the region closest to your group and save the database password in your password manager.
+1. **Crea un account e un progetto Supabase gratuiti**
+   - Vai su [supabase.com](https://supabase.com/) e crea un progetto sul piano **Free** (**0 €/mese**, nessuna carta di credito richiesta).
+   - Scegli la regione più vicina al tuo gruppo e salva la password del database nel tuo password manager.
 
-2. **Disable public sign-ups**
-   - In the Supabase Dashboard, open **Authentication** -> **Providers** -> **Email** (or **Sign In / Providers**).
-   - Turn **OFF** **Allow new users to sign up** while keeping the Email provider enabled so admin-created accounts can log in.
-   - Click **Save**.
+2. **Disabilita la registrazione pubblica**
+   - Nella Dashboard di Supabase apri **Authentication** -> **Providers** -> **Email** (oppure **Sign In / Providers**).
+   - Disattiva (**OFF**) **Allow new users to sign up**, mantenendo attivo il provider **Email** così che gli account creati dall'amministratore possano accedere.
+   - Clicca su **Save**.
 
-3. **Run the credential-lock spike SQL**
-   - Open **SQL Editor** in the Supabase Dashboard, paste the full contents of `supabase/spikes/00_credential_lock.sql`, and click **Run**.
-   - *(Note: `supabase/migrations/202612050001_foundation_and_auth.sql` in Step 1 is idempotent and safely runs either on top of this spike or on a fresh project. If you ever want to remove the spike objects alone, use `supabase/spikes/00_credential_lock_teardown.sql`.)*
+3. **Esegui lo script SQL di verifica del blocco credenziali**
+   - Apri **SQL Editor** nella Dashboard di Supabase, incolla l'intero contenuto di `supabase/spikes/00_credential_lock.sql` e clicca su **Run**.
+   - *(Nota: la migrazione `supabase/migrations/202612050001_foundation_and_auth.sql` del Passo 1 è idempotente e può essere eseguita in sicurezza sia sopra questo spike sia su un progetto nuovo. Se vuoi rimuovere solo gli oggetti dello spike, usa `supabase/spikes/00_credential_lock_teardown.sql`.)*
 
-4. **Locate your API credentials (never commit secrets)**
-   - Go to **Project Settings** -> **API Keys** (or **API**):
+4. **Individua le credenziali API (non committare mai segreti)**
+   - Vai su **Project Settings** -> **API Keys** (oppure **API**):
      - **Project URL**: `https://<project-ref>.supabase.co`
-     - **Publishable key** (`sb_publishable_...`) or legacy **anon** public key (`eyJ...`)
-     - **Secret key** (`sb_secret_...`) or legacy **service_role** key (`eyJ...`)
-   - Never write the Secret / `service_role` key into `docs/` or commit it to Git.
+     - **Publishable key** (`sb_publishable_...`) oppure chiave pubblica **anon** legacy (`eyJ...`)
+     - **Secret key** (`sb_secret_...`) oppure chiave **service_role** legacy (`eyJ...`)
+   - Non scrivere mai la Secret key / `service_role` in `docs/` e non committarla mai su Git.
 
-5. **Run the 8-check live credential-lock script**
-   - Run with temporary inline environment variables from the repository root:
+5. **Esegui lo script live di verifica del blocco credenziali (8 controlli)**
+   - Dalla cartella principale del repository, lancia il comando passando le variabili d'ambiente solo per questa esecuzione:
      ```bash
      SUPABASE_URL="https://<project-ref>.supabase.co" \
      SUPABASE_PUBLIC_KEY="<publishable-or-anon-key>" \
      SUPABASE_SECRET_KEY="<secret-or-service-role-key>" \
      node scripts/test-credential-lock.mjs
      ```
-   - Confirm `Result: ALL 8 CHECKS PASSED` (exit code `0`). The script always deletes its disposable test user in `finally`.
+   - Verifica che l'output termini con `Result: ALL 8 CHECKS PASSED` (codice di uscita `0`). Lo script elimina sempre l'utente di test temporaneo nel blocco `finally`.
 
 ---
 
-## Step 1: Run the 3 SQL Migrations in Exact Order
+## Passo 1: Eseguire le 7 migrazioni SQL nell'ordine esatto
 
-All migrations are idempotent. Run them **in exact order** in the Supabase **SQL Editor** (copy/paste each file and click **Run**), or via `npx supabase db push` after linking your project in Step 3:
+Tutte le migrazioni sono idempotenti. Eseguile **nell'ordine esatto** nel **SQL Editor** di Supabase (copia/incolla ogni file e clicca su **Run**), oppure tramite `npx supabase db push` dopo aver collegato il progetto al Passo 3. *(Se avevi già applicato le migrazioni precedenti, esegui solo le nuove migrazioni successive, senza riscrivere quelle già eseguite.)*
 
-1. `supabase/migrations/202612050001_foundation_and_auth.sql` — Private credential-lock grants & triggers, `admin_*` RPCs, `public.profiles` (single-admin index, `handle_new_auth_user` defaulting to `'member'`), `is_active_user()`, `is_admin()`, and profile RLS.
-2. `supabase/migrations/202612050002_events_docs_payments.sql` — `events`, `event_members`, `document_requirements`, `document_uploads`, `payments`, payment sync & status/timestamp triggers, upload validation trigger (10 MB cap), `admin_storage_summary()`, and least-privilege RLS policies.
-3. `supabase/migrations/202612050003_storage_bucket_and_policies.sql` — Private `event-documents` Storage bucket (`public = false`, **10 MB** `10485760` byte limit, `application/pdf`, `image/jpeg`, `image/png` allowlist), `can_access_document_object()`, `can_write_document_object()`, approved-upload write lock, and `storage.objects` RLS policies.
+1. `supabase/migrations/202612050001_foundation_and_auth.sql` — Grant temporanei e trigger del blocco credenziali in schema `private`, RPC `admin_*`, tabella `public.profiles` (indice per amministratore unico, `handle_new_auth_user` con ruolo predefinito `'member'`), funzioni `is_active_user()` e `is_admin()`, policy RLS sui profili.
+2. `supabase/migrations/202612050002_events_docs_payments.sql` — Tabelle `events`, `event_members`, `document_requirements`, `document_uploads`, `payments`, trigger di sincronizzazione pagamenti e controllo stati/timestamp, trigger di validazione upload (limite 10 MB), RPC `admin_storage_summary()` e policy RLS a privilegio minimo.
+3. `supabase/migrations/202612050003_storage_bucket_and_policies.sql` — Bucket Storage privato `event-documents` (`public = false`, limite **10 MB** `10485760` byte, allowlist `application/pdf`, `image/jpeg`, `image/png`), funzioni `can_access_document_object()` e `can_write_document_object()`, blocco di sovrascrittura sui documenti approvati e policy RLS su `storage.objects`.
+4. `supabase/migrations/202612060001_event_date_and_payment_all.sql` — Colonne `event_date` e `event_time` (Data di svolgimento) su `public.events`, estensione dei vincoli CHECK, del trigger `guard_payment_update()` e della policy `payments_update_member` per il quarto metodo di pagamento `'all'` («Tutti i metodi accettati»).
+5. `supabase/migrations/202612060002_optional_payment_channels.sql` — Rende PayPal e IBAN compilabili in modo indipendente/opzionale sugli eventi con metodo `'all'` (`events_paypal_fields` e `events_iban_fields`).
+6. `supabase/migrations/202612060003_paper_documents.sql` — Supporto ai documenti consegnati in forma cartacea (`status = 'paper_delivered'`, colonne file nullable quando cartaceo, impostazione/rimozione riservata all'amministratore con registrazione di chi e quando, blocco modifiche da parte del membro e aggiornamento di `admin_storage_summary()`).
+7. `supabase/migrations/202612060004_event_emails.sql` — Tabelle `event_emails` e `event_email_logs` (RLS riservato all'amministratore, blocco modifiche dopo l'invio, indice univoco parziale per invio automatico al più una volta per membro), creazione automatica delle 3 email predefinite su ogni evento (creazione, scadenza, follow-up **+24 ore dopo la scadenza**) e RPC pubblica in sola lettura `public.health_ping()`.
 
-If using the Supabase CLI instead of the SQL Editor:
+Se preferisci usare la CLI di Supabase invece dell'SQL Editor:
 
 ```bash
 npx supabase login
@@ -58,20 +62,20 @@ npx supabase db push
 
 ---
 
-## Step 2: Create the Single Admin User & Promote Role
+## Passo 2: Creare l'unico utente Amministratore e promuoverne il ruolo
 
-Group Hub enforces a single active admin (`profiles_single_admin_uidx` allows only one row with `role = 'admin'`).
+Group Hub consente un solo amministratore attivo (`profiles_single_admin_uidx` permette una sola riga con `role = 'admin'`).
 
-1. Open Supabase Dashboard -> **Authentication** -> **Users**.
-2. Click **Add user** -> **Create new user**.
-3. Enter your admin email and a strong password, make sure **Auto Confirm User** is checked, and click **Create user**.
-4. Open **SQL Editor** and run the exact SQL below (replacing `'Admin Name'` and `'you@example.com'` with your name and admin email):
+1. Nella Dashboard di Supabase apri **Authentication** -> **Users**.
+2. Clicca su **Add user** -> **Create new user**.
+3. Inserisci l'email dell'amministratore e una password robusta, assicurati che **Auto Confirm User** sia selezionato e clicca su **Create user**.
+4. Apri **SQL Editor** ed esegui esattamente la query seguente (sostituendo `'Nome Admin'` e `'tu@esempio.it'` con il tuo nome e la tua email):
 
 ```sql
-UPDATE public.profiles SET role = 'admin', full_name = 'Admin Name' WHERE lower(email) = lower('you@example.com');
+UPDATE public.profiles SET role = 'admin', full_name = 'Nome Admin' WHERE lower(email) = lower('tu@esempio.it');
 ```
 
-Optional sanity check in SQL Editor (should return 1 row with `role = 'admin'`):
+Verifica facoltativa in SQL Editor (deve restituire 1 riga con `role = 'admin'`):
 
 ```sql
 SELECT id, email, full_name, role, is_active FROM public.profiles WHERE role = 'admin';
@@ -79,11 +83,11 @@ SELECT id, email, full_name, role, is_active FROM public.profiles WHERE role = '
 
 ---
 
-## Step 3: Deploy the `admin-members` Edge Function
+## Passo 3: Distribuire la Edge Function `admin-members`
 
-The `admin-members` Edge Function handles member creation (generating strong random one-time passwords), editing member name/email, password resets, and deactivation/reactivation. Deploy with `--no-verify-jwt` (matching `supabase/config.toml`) because the function validates the caller's JWT and admin role explicitly via `supabaseAdmin.auth.getUser(token)` and supports modern `sb_publishable_` keys.
+La Edge Function `admin-members` gestisce la creazione dei membri (generando password casuali robuste una tantum), la modifica di nome/email, il reset della password e la disattivazione/riattivazione degli account. Esegui il deploy con `--no-verify-jwt` (coerentemente con `supabase/config.toml`) perché la funzione verifica esplicitamente il JWT del chiamante e il ruolo amministratore tramite `supabaseAdmin.auth.getUser(token)` e supporta le nuove chiavi `sb_publishable_`.
 
-Run from the repository root:
+Esegui dalla cartella principale del repository:
 
 ```bash
 npx supabase login
@@ -91,23 +95,23 @@ npx supabase link --project-ref <project-ref>
 npx supabase functions deploy admin-members --no-verify-jwt
 ```
 
-`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are injected automatically by Supabase.
+`SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY` vengono iniettate automaticamente da Supabase.
 
-*(Optional — recommended once your frontend URL is final)* Lock CORS to your exact GitHub Pages or custom domain origin:
+*(Opzionale — consigliato una volta definito l'URL finale del frontend)* Limita CORS esattamente all'origine del tuo sito GitHub Pages o dominio personalizzato:
 
 ```bash
-npx supabase secrets set ALLOWED_ORIGIN="https://<your-site-origin>"
+npx supabase secrets set ALLOWED_ORIGIN="https://<tua-origine-sito>"
 ```
 
-Example origins:
-- GitHub Pages project site: `https://<your-github-username>.github.io`
-- Custom domain: `https://hub.yourdomain.com`
+Esempi di origine:
+- Sito GitHub Pages di progetto: `https://<tuo-username-github>.github.io`
+- Dominio personalizzato: `https://hub.tuodominio.it`
 
 ---
 
-## Step 4: Configure `docs/config.js`
+## Passo 4: Configurare `docs/config.js`
 
-Open `docs/config.js` and replace only the two placeholder values with your Supabase **Project URL** and **Publishable / anon public key**:
+Apri `docs/config.js` e sostituisci solo i due valori segnaposto con il tuo **Project URL** e la tua chiave pubblica (**Publishable key** o **anon key**):
 
 ```js
 export const CONFIG = {
@@ -123,75 +127,151 @@ export const CONFIG = {
 };
 ```
 
-> **Security rule:** Store **ONLY** `SUPABASE_URL` and `SUPABASE_PUBLIC_KEY` (the public Publishable or `anon` key) in `docs/config.js`. Never place `SUPABASE_SECRET_KEY` or `service_role` keys anywhere under `docs/` or in Git history.
+> **Regola di sicurezza:** Inserisci in `docs/config.js` **SOLO** `SUPABASE_URL` e `SUPABASE_PUBLIC_KEY` (la chiave pubblica Publishable o `anon`). Non inserire mai `SUPABASE_SECRET_KEY` o chiavi `service_role` in `docs/` o nella cronologia Git.
 
-While `docs/config.js` still holds `'YOUR_SUPABASE_URL'` or `'YOUR_SUPABASE_PUBLIC_KEY'`, the frontend renders a calm setup notice instead of attempting API requests.
+Finché `docs/config.js` contiene `'YOUR_SUPABASE_URL'` o `'YOUR_SUPABASE_PUBLIC_KEY'`, il frontend mostra un avviso di configurazione senza inviare richieste API.
 
 ---
 
-## Step 5: Push to a Public GitHub Repo & Enable GitHub Pages
+## Passo 5: Pubblicare su un repository GitHub pubblico e attivare GitHub Pages
 
-GitHub Pages Free requires a **public** repository.
+GitHub Pages sul piano gratuito richiede un repository **pubblico**.
 
-1. Commit your repository (including `docs/.nojekyll`, `docs/config.js`, `docs/index.html`, `docs/styles.css`, and `docs/js/`) and push to `main`:
+1. Esegui il commit del repository (inclusi `docs/.nojekyll`, `docs/config.js`, `docs/index.html`, `docs/styles.css` e `docs/js/`) e il push su `main`:
    ```bash
    git add .
    git commit -m "Deploy Group Hub"
    git push -u origin main
    ```
-2. In your GitHub repository, open **Settings** -> **Pages**.
-3. Under **Build and deployment**:
+2. Nel tuo repository GitHub apri **Settings** -> **Pages**.
+3. Alla voce **Build and deployment**:
    - **Source:** `Deploy from a branch`
-   - **Branch:** `main`, folder: `/docs`
-4. Click **Save** and wait 1–2 minutes for the Pages build to finish. Your site will be live at `https://<your-github-username>.github.io/<your-repo-name>/`.
-5. In Supabase Dashboard -> **Authentication** -> **URL Configuration**, set **Site URL** to your live HTTPS URL.
+   - **Branch:** `main`, cartella: `/docs`
+4. Clicca su **Save** e attendi 1–2 minuti per la pubblicazione. Il sito sarà raggiungibile su `https://<tuo-username-github>.github.io/<nome-repo>/`.
+5. Nella Dashboard di Supabase apri **Authentication** -> **URL Configuration** e imposta **Site URL** con il tuo URL HTTPS pubblicato.
 
 ---
 
-## Step 6 (Optional): Custom Domain & DNS
+## Passo 6 (Opzionale): Dominio personalizzato e DNS
 
-### Option A — Subdomain (recommended, e.g. `hub.yourdomain.com`)
+### Opzione A — Sottodominio (consigliata, es. `hub.tuodominio.it`)
 
-At your DNS provider, create one `CNAME` record:
+Presso il tuo provider DNS crea un record `CNAME`:
 
-| Type | Name / Host | Target / Value |
+| Tipo | Nome / Host | Destinazione / Valore |
 | :--- | :--- | :--- |
-| `CNAME` | `hub` | `<your-github-username>.github.io` |
+| `CNAME` | `hub` | `<tuo-username-github>.github.io` |
 
-### Option B — Apex domain (e.g. `yourdomain.com`)
+### Opzione B — Dominio radice / apex (es. `tuodominio.it`)
 
-At your DNS provider, create four `A` records pointing `@` to GitHub Pages' official IPv4 addresses:
+Presso il tuo provider DNS crea quattro record `A` che puntano `@` agli indirizzi IPv4 ufficiali di GitHub Pages:
 
-| Type | Name / Host | Value |
+| Tipo | Nome / Host | Valore |
 | :--- | :--- | :--- |
 | `A` | `@` | `185.199.108.153` |
 | `A` | `@` | `185.199.109.153` |
 | `A` | `@` | `185.199.110.153` |
 | `A` | `@` | `185.199.111.153` |
 
-Optionally also add GitHub's four IPv6 `AAAA` records:
+Facoltativamente aggiungi anche i quattro record IPv6 `AAAA` di GitHub:
 
-| Type | Name / Host | Value |
+| Tipo | Nome / Host | Valore |
 | :--- | :--- | :--- |
 | `AAAA` | `@` | `2606:50c0:8000::153` |
 | `AAAA` | `@` | `2606:50c0:8001::153` |
 | `AAAA` | `@` | `2606:50c0:8002::153` |
 | `AAAA` | `@` | `2606:50c0:8003::153` |
 
-### Bind the Domain in GitHub Pages & Supabase
+### Collegare il dominio in GitHub Pages e Supabase
 
-1. In GitHub repository **Settings** -> **Pages** -> **Custom domain**, enter `hub.yourdomain.com` (or `yourdomain.com`) and click **Save** (GitHub commits `docs/CNAME` automatically).
-2. Wait for DNS propagation and automatic Let's Encrypt TLS certificate provisioning (usually a few minutes, up to 24 hours), then check **Enforce HTTPS**.
-3. Update Supabase Dashboard -> **Authentication** -> **URL Configuration** -> **Site URL** to `https://hub.yourdomain.com` (or `https://yourdomain.com`).
-4. If you configured `ALLOWED_ORIGIN` in Step 3, update it to match the new custom domain origin (`npx supabase secrets set ALLOWED_ORIGIN="https://hub.yourdomain.com"`).
+1. Nel repository GitHub vai su **Settings** -> **Pages** -> **Custom domain**, inserisci `hub.tuodominio.it` (oppure `tuodominio.it`) e clicca su **Save** (GitHub crea automaticamente il file `docs/CNAME`).
+2. Attendi la propagazione DNS e l'emissione automatica del certificato TLS Let's Encrypt (di solito pochi minuti, fino a 24 ore), quindi attiva **Enforce HTTPS**.
+3. Aggiorna in Supabase Dashboard -> **Authentication** -> **URL Configuration** -> **Site URL** il valore con `https://hub.tuodominio.it` (oppure `https://tuodominio.it`).
+4. Se hai configurato `ALLOWED_ORIGIN` al Passo 3, aggiornalo con la nuova origine del dominio personalizzato (`npx supabase secrets set ALLOWED_ORIGIN="https://hub.tuodominio.it"`).
 
 ---
 
-## Step 7: Live RLS Verification, Break-Glass Admin Password Change & 7-Day Pause Recovery
+## Passo 7: Email automatiche (Gmail + App Password a 16 caratteri), scheduler `pg_cron` e keep-alive
 
-### 1. Run the 12-check live RLS & Storage verification script
+Questo passo configura l'invio gratuito delle 3 email automatiche per evento (**Creazione**, **Scadenza** e **Follow-up a +24 ore dopo la scadenza** per i soli membri attivi assegnati) tramite il tuo account Gmail personale su porta SMTP **465 (TLS implicito)**.
 
-Run from the repository root with temporary inline environment variables:
+### 7.1 Attiva la Verifica in due passaggi su Gmail e genera l'App Password a 16 caratteri
+
+1. Accedi al tuo account Google su [myaccount.google.com/security](https://myaccount.google.com/security).
+2. Nella sezione **Come accedi a Google**, attiva **Verifica in due passaggi** se non è già attiva.
+3. Torna in **Sicurezza** -> **Verifica in due passaggi** -> scorri in fondo fino a **Password per le app** (oppure visita [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)).
+4. Inserisci un nome per l'app (es. `Group Hub`) e clicca su **Crea**.
+5. Google mostra una password casuale di **16 caratteri** (es. `abcd efgh ijkl mnop`). Copiala in un posto sicuro: **non committarla mai su Git** e non inserirla in `docs/` o nel database.
+
+### 7.2 Salva i segreti SOLO su Supabase (mai nel repository)
+
+1. Genera un segreto casuale per autorizzare le chiamate dello scheduler `pg_cron` verso la Edge Function:
+   ```bash
+   openssl rand -hex 32
+   ```
+   Annota temporaneamente il valore generato (`<EMAIL_CRON_SECRET>`): ti servirà anche al punto 7.5 nello SQL Editor (senza salvarlo nei file del repository).
+2. Imposta i segreti nella Dashboard/CLI di Supabase (sostituendo con i tuoi valori reali; `SITE_URL` è l'URL pubblico HTTPS del tuo sito GitHub Pages o dominio personalizzato):
+   ```bash
+   npx supabase secrets set \
+     GMAIL_USER="tua.email@gmail.com" \
+     GMAIL_APP_PASSWORD="abcdefghijklmnop" \
+     EMAIL_CRON_SECRET="<EMAIL_CRON_SECRET>" \
+     SITE_URL="https://<tuo-username-github>.github.io/<nome-repo>/"
+   ```
+   *(Puoi copiare l'App Password con o senza spazi: la funzione rimuove automaticamente gli spazi prima dell'autenticazione SMTP e non registra mai credenziali nei log o negli errori.)*
+
+### 7.3 Distribuisci la Edge Function `send-event-emails`
+
+Assicurati di aver prima eseguito la migrazione 7 (`202612060004_event_emails.sql` del Passo 1), quindi esegui il deploy dalla cartella del repository:
+
+```bash
+npx supabase functions deploy send-event-emails --no-verify-jwt
+```
+
+> Il flag `--no-verify-jwt` è intenzionale (coerente con `supabase/config.toml`) perché l'autenticazione viene verificata lato server dentro la funzione: `x-cron-secret` a tempo costante per lo scheduler oppure JWT verificato + profilo admin attivo per gli invii dal pannello.
+
+### 7.4 TEST OBBLIGATORIO LIVE SU PORTA 465 (dalla funzione deployata, NON in locale)
+
+> **Avviso importante:** Supabase Edge Functions blocca il traffico SMTP in uscita sulle porte 25 e 587. Esegui **questo test dalla funzione appena deployata** PRIMA di abilitare `pg_cron`:
+
+```bash
+curl -i -X POST "https://<project-ref>.supabase.co/functions/v1/send-event-emails" \
+  -H "apikey: <publishable-or-anon-key>" \
+  -H "x-cron-secret: <EMAIL_CRON_SECRET>" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"test_smtp","to":"tua.email@gmail.com"}'
+```
+
+- **Se risponde `HTTP 200` con `{"ok":true,"host":"smtp.gmail.com","port":465,...}`** e ricevi l'email di prova (controlla anche la cartella Spam al primo invio): la porta **465** è raggiungibile — procedi pure con il punto **7.5**.
+- **Se la chiamata va in timeout, restituisce errore `HTTP 502` o la porta 465 risulta bloccata/inaffidabile:** **FERMATI QUI**, non attivare ancora lo scheduler e riporta il messaggio di errore esatto per decidere se passare al fallback via HTTPS (Google Apps Script).
+
+### 7.5 Abilita lo scheduler gratuito (`pg_cron` + `pg_net` + Vault)
+
+1. Apri `supabase/spikes/01_email_cron_setup.sql` **solo in locale / negli appunti** (non committare i segreti sostituiti nel repository!).
+2. Copia il contenuto nel **SQL Editor** di Supabase, sostituisci `<PROJECT_REF>` con il riferimento del tuo progetto (`https://<project-ref>.supabase.co`) e `<EMAIL_CRON_SECRET>` con lo stesso segreto salvato al punto 7.2, poi clicca su **Run**.
+3. Verifica nella risposta SQL che risultino attivi due job (`active = true`):
+   - `group-hub-send-due-emails` (`*/5 * * * *` — controlla ogni 5 minuti in UTC le email dovute e gestisce fino a 3 tentativi in caso di errore temporaneo);
+   - `group-hub-cleanup-cron-history` (`0 3 * * 0` — pulisce ogni settimana i log `cron.job_run_details` più vecchi di 7 giorni per non riempire i 500 MB del piano Free).
+
+**Limiti verificati dello scheduler gratuito:**
+- `pg_cron`, `pg_net` e Vault sono disponibili sul piano **Supabase Free (0 €)**.
+- Tutti i cron girano in **UTC** con granularità di **5 minuti** (`*/5 * * * *`), quindi le email programmate partono con uno scarto di 0–5 minuti rispetto all'orario impostato.
+- Per rispettare il limite giornaliero degli account Gmail gratuiti (~500 destinatari/giorno), `send-event-emails` applica una pausa tra gli invii (~350 ms) e blocca nuovi invii se nelle ultime 24 ore risultano già spedite **450 email**, mostrando l'avviso chiaro nella scheda dell'evento.
+
+### 7.6 Keep-alive anti-pausa dopo 7 giorni (`.github/workflows/keepalive.yml`)
+
+- Un progetto Supabase Free che entra in pausa dopo 7 giorni di inattività **non esegue più `pg_cron` né invia email**, e gli job interni `pg_cron` da soli non garantiscono che il progetto resti sveglio.
+- Il workflow GitHub Actions [`.github/workflows/keepalive.yml`](.github/workflows/keepalive.yml) effettua automaticamente ogni **3 giorni** (`0 8 */3 * *`) una chiamata pubblica in sola lettura `POST /rest/v1/rpc/health_ping` usando **unicamente** URL e chiave pubblica letti da `docs/config.js` (nessun segreto in GitHub Actions).
+- Verifica su GitHub in **Settings -> Actions -> General** che i workflow siano abilitati e fai un primo test dalla scheda **Actions -> Supabase Keep-Alive -> Run workflow**.
+- **Nota operativa importante:** GitHub disattiva automaticamente i workflow pianificati (`schedule`) se un repository resta **60 giorni consecutivi senza commit**. In tal caso GitHub invia un'email di notifica e puoi riattivare il workflow con un clic dalla scheda **Actions** (oppure fare un piccolo commit).
+
+---
+
+## Passo 8: Verifica live RLS, cambio password Admin di emergenza e pausa di 7 giorni
+
+### 1. Eseguire lo script live di verifica RLS, Storage ed Email (17 controlli)
+
+Esegui dalla cartella principale del repository con variabili d'ambiente temporanee inline:
 
 ```bash
 SUPABASE_URL="https://<project-ref>.supabase.co" \
@@ -202,33 +282,33 @@ ADMIN_PASSWORD="<admin-password>" \
 node scripts/verify-rls.mjs
 ```
 
-- **`ADMIN_EMAIL` and `ADMIN_PASSWORD` are optional.** Because `profiles_single_admin_uidx` enforces a single admin row, if an admin already exists from Step 2 and you omit `ADMIN_EMAIL` / `ADMIN_PASSWORD`, Check `10a` skips Admin-JWT read/write assertions cleanly while all anonymous, cross-member isolation, Storage MIME/path, approved-upload lock, immediate member deactivation, and `admin-members` Edge Function checks still execute and clean up all disposable test rows/files in `finally`.
-- Pass `ADMIN_EMAIL` and `ADMIN_PASSWORD` if you also want Check `10a` to actively exercise Admin-JWT document approval and payment confirmation against a disposable test event.
-- Expect exit code `0` and `ALL ... ACTIVE CHECKS PASSED`.
+- **`ADMIN_EMAIL` e `ADMIN_PASSWORD` sono facoltative.** Poiché `profiles_single_admin_uidx` impone un solo account amministratore, se l'amministratore del Passo 2 esiste già e ometti `ADMIN_EMAIL` / `ADMIN_PASSWORD`, il controllo `10a` salta in modo pulito le asserzioni di lettura/scrittura con JWT Admin, mentre vengono comunque eseguiti tutti i controlli su utenti anonimi, isolamento tra membri, validazione MIME/percorsi Storage, blocco di sovrascrittura dei file approvati, blocco delle tabelle email (`event_emails`/`event_email_logs`), `health_ping()`, disattivazione immediata dei membri e Edge Function `admin-members` + `send-event-emails`, con pulizia garantita nel blocco `finally`.
+- Passa `ADMIN_EMAIL` e `ADMIN_PASSWORD` se desideri che il controllo `10a` verifichi attivamente anche approvazione documenti e conferma pagamenti con JWT Admin su un evento di test temporaneo.
+- Risultato atteso: codice di uscita `0` e `ALL ... ACTIVE CHECKS PASSED`.
 
-### 2. Break-glass Admin password change
+### 2. Cambio password di emergenza dell'Amministratore (break-glass)
 
-Because `tr_enforce_auth_users_credential_lock` blocks ungranted updates to `encrypted_password` on `auth.users` (even from the Supabase Auth Dashboard), if the Admin ever needs to change their own password:
+Poiché il trigger `tr_enforce_auth_users_credential_lock` blocca qualsiasi modifica non autorizzata di `encrypted_password` su `auth.users` (anche dalla Dashboard Auth di Supabase), se l'Amministratore dovesse cambiare la propria password:
 
-1. Find the admin's UUID in **Authentication -> Users** or run in **SQL Editor**:
+1. Recupera l'UUID dell'amministratore in **Authentication -> Users** oppure esegui in **SQL Editor**:
    ```sql
    SELECT id, email FROM public.profiles WHERE role = 'admin';
    ```
-2. Grant a short-lived (60-second max) credential-change window in **SQL Editor**:
+2. Concedi una finestra temporanea (massimo 60 secondi) di modifica credenziali in **SQL Editor**:
    ```sql
    SELECT public.admin_grant_credential_change('<admin-user-uuid>', 60);
    ```
-3. Within 60 seconds, update the Admin's password in Supabase Dashboard -> **Authentication** -> **Users**.
-4. Immediately clear the grant in **SQL Editor**:
+3. Entro 60 secondi aggiorna la password dell'Amministratore in Supabase Dashboard -> **Authentication** -> **Users**.
+4. Revoca immediatamente il permesso in **SQL Editor**:
    ```sql
    SELECT public.admin_clear_credential_change('<admin-user-uuid>');
    ```
-   *(Optional)* To also revoke existing refresh tokens/sessions for that user:
+   *(Opzionale)* Per revocare subito anche tutti i refresh token e le sessioni esistenti di quell'utente:
    ```sql
    SELECT public.admin_revoke_user_sessions('<admin-user-uuid>');
    ```
 
-### 3. 7-day inactivity pause recovery & backups (Supabase Free tier)
+### 3. Ripristino dopo la pausa di 7 giorni e backup (piano Supabase Free)
 
-- **Restoring a paused project:** Supabase Free projects automatically pause after 7 days with zero traffic (your database rows and Storage files are preserved). When paused, Group Hub shows a calm banner asking the user to ask their admin to restore the backend and retry. Open your project in the Supabase Dashboard, click **Restore project**, wait ~1–2 minutes for provisioning, and click **Retry** in Group Hub.
-- **Periodic CSV backups:** Supabase Free includes no automatic daily backups. Use the **Export Payments CSV** button inside each event's admin detail page periodically to keep lightweight local payment records.
+- **Ripristinare un progetto in pausa:** I progetti Supabase sul piano gratuito entrano automaticamente in pausa dopo 7 giorni senza traffico (tutti i dati del database e i file su Storage restano intatti). Quando il progetto è in pausa, Group Hub mostra un banner chiaro in italiano invitando l'utente a chiedere all'amministratore di riattivare il servizio e riprovare. Apri il progetto nella Dashboard di Supabase, clicca su **Restore project**, attendi 1–2 minuti il ripristino e clicca su **Riprova** in Group Hub.
+- **Backup CSV periodici:** Il piano Supabase Free non include backup giornalieri automatici. Usa regolarmente il pulsante **Esporta CSV pagamenti** nella pagina di dettaglio di ogni evento per conservare copie locali leggere dello stato dei pagamenti.

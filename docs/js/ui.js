@@ -39,7 +39,7 @@ export function showToast(message, variant = 'info') {
   const closeBtn = el('button', {
     type: 'button',
     className: 'toast-close',
-    ariaLabel: 'Dismiss notification',
+    ariaLabel: 'Chiudi notifica',
     textContent: '×',
     onClick: dismiss,
   });
@@ -71,7 +71,7 @@ async function copyText(text) {
   const ok = document.execCommand('copy');
   helper.remove();
   if (!ok) {
-    throw new Error('Clipboard access unavailable.');
+    throw new Error('Accesso agli appunti non disponibile.');
   }
 }
 
@@ -84,15 +84,15 @@ export function createCopyButton(label, textToCopy) {
     onClick: async () => {
       try {
         await copyText(String(textToCopy ?? ''));
-        button.textContent = 'Copied!';
-        showToast('Copied to clipboard.', 'success');
+        button.textContent = 'Copiato!';
+        showToast('Copiato negli appunti.', 'success');
         if (resetTimer !== null) clearTimeout(resetTimer);
         resetTimer = setTimeout(() => {
           button.textContent = label;
           resetTimer = null;
         }, 1800);
       } catch {
-        showToast('Unable to copy automatically. Please copy the text manually.', 'warning');
+        showToast('Impossibile copiare automaticamente. Copia il testo manualmente.', 'warning');
       }
     },
   });
@@ -132,7 +132,7 @@ export function openModal({ title, body, actions = [] }) {
   const closeBtn = el('button', {
     type: 'button',
     className: 'btn btn-ghost btn-sm modal-close',
-    ariaLabel: 'Close dialog',
+    ariaLabel: 'Chiudi finestra',
     textContent: '×',
     onClick: closeModal,
   });
@@ -221,7 +221,7 @@ export function showCredentialModal({ title, email, password, subtitle = '' }) {
       { className: 'banner banner-warning small' },
       el('span', {
         textContent:
-          'One-time notice: This generated password is shown only once and cannot be retrieved again after you close this dialog.',
+          'Avviso importante: questa password generata viene mostrata una sola volta e non potrà più essere recuperata dopo aver chiuso questa finestra.',
       }),
     ),
   );
@@ -249,20 +249,20 @@ export function showCredentialModal({ title, email, password, subtitle = '' }) {
     el(
       'div',
       { className: 'row-wrap' },
-      createCopyButton('Copy Password', safePassword),
+      createCopyButton('Copia password', safePassword),
       createCopyButton(
-        'Copy Email & Password',
+        'Copia email e password',
         `Email: ${safeEmail}\nPassword: ${safePassword}`,
       ),
     ),
   );
 
   openModal({
-    title: title || 'Member Credentials',
+    title: title || 'Credenziali membro',
     body: parts,
     actions: [
       {
-        label: 'Done',
+        label: 'Chiudi',
         variant: 'primary',
         onClick: closeModal,
       },
@@ -278,17 +278,17 @@ function renderActionBanner(message, variant, onRetry) {
     const retryBtn = el('button', {
       type: 'button',
       className: 'btn btn-secondary btn-sm',
-      textContent: 'Retry',
+      textContent: 'Riprova',
       onClick: async () => {
         if (retryBtn.disabled) return;
         retryBtn.disabled = true;
-        retryBtn.textContent = 'Retrying...';
+        retryBtn.textContent = 'Nuovo tentativo...';
         try {
           await onRetry();
         } finally {
           if (retryBtn.isConnected) {
             retryBtn.disabled = false;
-            retryBtn.textContent = 'Retry';
+            retryBtn.textContent = 'Riprova';
           }
         }
       },
@@ -301,14 +301,14 @@ function renderActionBanner(message, variant, onRetry) {
 
 export function renderPausedBanner(onRetry) {
   return renderActionBanner(
-    'Service temporarily unavailable — your free-tier backend may be paused after 7 days of inactivity. Ask your admin to restore it in the Supabase dashboard, then retry.',
+    "Servizio temporaneamente non disponibile — il database gratuito potrebbe essere in pausa dopo 7 giorni di inattività. Chiedi all'amministratore di riattivarlo nella dashboard di Supabase, poi riprova.",
     'warning',
     onRetry,
   );
 }
 
 export function renderErrorBanner(message, onRetry) {
-  return renderActionBanner(message || 'Something went wrong.', 'danger', onRetry);
+  return renderActionBanner(message || 'Si è verificato un errore.', 'danger', onRetry);
 }
 
 export function renderSetupNotice() {
@@ -324,13 +324,13 @@ export function renderSetupNotice() {
         { className: 'banner banner-info' },
         el('span', {
           textContent:
-            'Frontend setup required: configure SUPABASE_URL and SUPABASE_PUBLIC_KEY in docs/config.js.',
+            'Configurazione frontend richiesta: imposta SUPABASE_URL e SUPABASE_PUBLIC_KEY in docs/config.js.',
         }),
       ),
       el('p', {
         className: 'muted small no-margin',
         textContent:
-          'Use only your public Publishable/anon key in docs/config.js (see Step 4 in MANUAL.md). Never store any Secret or service_role key in the repository.',
+          'Inserisci in docs/config.js solo la chiave pubblica (Publishable/anon — vedi Passo 4 in MANUAL.md). Non salvare mai chiavi Secret o service_role nel repository.',
       }),
     ),
   );
@@ -349,12 +349,12 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
       el('a', {
         href: '#/admin',
         className: `nav-link${isEventRoute ? ' active' : ''}`,
-        textContent: 'Events',
+        textContent: 'Eventi',
       }),
       el('a', {
         href: '#/admin/members',
         className: `nav-link${activeRoute === 'admin-members' ? ' active' : ''}`,
-        textContent: 'Members',
+        textContent: 'Membri',
       }),
     );
   } else {
@@ -362,7 +362,7 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
       el('a', {
         href: '#/dashboard',
         className: `nav-link${activeRoute === 'member-dashboard' ? ' active' : ''}`,
-        textContent: 'Dashboard',
+        textContent: 'Bacheca',
       }),
     );
   }
@@ -383,7 +383,7 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
           className: 'brand',
           textContent: CONFIG.APP_NAME,
         }),
-        el('nav', { className: 'nav', ariaLabel: 'Primary navigation' }, navLinks),
+        el('nav', { className: 'nav', ariaLabel: 'Navigazione principale' }, navLinks),
       ),
       el(
         'div',
@@ -397,7 +397,7 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-sm',
-          textContent: 'Sign out',
+          textContent: 'Esci',
           onClick: onSignOut,
         }),
       ),
@@ -413,10 +413,10 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
 }
 
 const DEADLINE_META = {
-  overdue: { label: 'Overdue', variant: 'danger' },
-  soon: { label: 'Due soon', variant: 'warning' },
-  upcoming: { label: 'Upcoming', variant: 'info' },
-  none: { label: 'No deadline', variant: 'neutral' },
+  overdue: { label: 'Scaduto', variant: 'danger' },
+  soon: { label: 'In scadenza', variant: 'warning' },
+  upcoming: { label: 'In arrivo', variant: 'info' },
+  none: { label: 'Nessuna scadenza', variant: 'neutral' },
 };
 
 export function renderDeadlineBadge(iso) {
@@ -426,23 +426,31 @@ export function renderDeadlineBadge(iso) {
 }
 
 const UPLOAD_STATUS_META = {
-  uploaded: { label: 'Uploaded', variant: 'info' },
-  approved: { label: 'Approved', variant: 'success' },
-  rejected: { label: 'Rejected', variant: 'danger' },
+  uploaded: { label: 'Caricato', variant: 'info' },
+  approved: { label: 'Approvato', variant: 'success' },
+  rejected: { label: 'Rifiutato', variant: 'danger' },
+  paper_delivered: { label: 'Consegnato in forma cartacea', variant: 'success' },
 };
 
 export function renderUploadStatusBadge(upload, isRequired = true) {
   if (!upload) {
-    return statusBadge('Missing', isRequired ? 'warning' : 'neutral');
+    return statusBadge('Mancante', isRequired ? 'warning' : 'neutral');
   }
-  const meta = UPLOAD_STATUS_META[upload.status] || { label: 'Uploaded', variant: 'info' };
+  const meta = UPLOAD_STATUS_META[upload.status] || { label: 'Caricato', variant: 'info' };
   return statusBadge(meta.label, meta.variant);
 }
 
-export function openExternalUrlWithFallback(rawUrl, fallbackSlot, linkLabel = 'Open file link') {
+export function renderParticipationBadge(participation) {
+  if (participation?.confirmed) {
+    return statusBadge('Confermato', 'success');
+  }
+  return statusBadge('Non confermato', 'warning');
+}
+
+export function openExternalUrlWithFallback(rawUrl, fallbackSlot, linkLabel = 'Apri file') {
   const safeUrl = sanitizeHref(rawUrl);
   if (!safeUrl) {
-    throw new Error('Blocked unsafe file URL.');
+    throw new Error('URL del file non valido o bloccato.');
   }
 
   if (fallbackSlot) {
@@ -463,7 +471,7 @@ export function openExternalUrlWithFallback(rawUrl, fallbackSlot, linkLabel = 'O
         { className: 'popup-fallback-row' },
         el('span', {
           className: 'small muted',
-          textContent: `Popup blocked — open link directly (valid for ${ttl}s):`,
+          textContent: `Popup bloccato — apri il link direttamente (valido per ${ttl}s):`,
         }),
         el('a', {
           href: safeUrl,
@@ -477,6 +485,6 @@ export function openExternalUrlWithFallback(rawUrl, fallbackSlot, linkLabel = 'O
     fallbackSlot.classList.remove('hidden');
   }
 
-  showToast('Popup blocked — use the link shown below to open the file.', 'warning');
+  showToast('Popup bloccato — usa il link mostrato sotto per aprire il file.', 'warning');
   return false;
 }

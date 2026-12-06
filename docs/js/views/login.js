@@ -12,12 +12,15 @@ import {
 function mapAuthError(err) {
   const raw = String(err?.message || err?.error_description || '');
   if (/banned|disabled|deactivated/i.test(raw)) {
-    return 'This account has been deactivated. Contact your group administrator.';
+    return "Questo account è stato disattivato. Contatta l'amministratore del gruppo.";
   }
   if (/invalid login credentials/i.test(raw)) {
-    return 'Invalid email or password.';
+    return 'Email o password non validi.';
   }
-  return raw || 'Unable to sign in. Please try again.';
+  if (/rate limit|too many requests/i.test(raw)) {
+    return 'Troppi tentativi di accesso. Attendi qualche minuto e riprova.';
+  }
+  return raw || 'Impossibile accedere. Riprova.';
 }
 
 export function renderLoginView({
@@ -51,7 +54,7 @@ export function renderLoginView({
     type: 'email',
     className: 'input',
     autocomplete: 'username',
-    placeholder: 'member@example.com',
+    placeholder: 'membro@esempio.it',
     required: true,
   });
 
@@ -67,7 +70,7 @@ export function renderLoginView({
   const submitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary w-full',
-    textContent: 'Sign in',
+    textContent: 'Accedi',
   });
 
   const attemptSignIn = async () => {
@@ -81,7 +84,7 @@ export function renderLoginView({
         el(
           'div',
           { className: 'banner banner-danger', role: 'alert' },
-          el('span', { textContent: 'Please enter a valid email address.' }),
+          el('span', { textContent: 'Inserisci un indirizzo email valido.' }),
         ),
       );
       emailInput.focus();
@@ -93,7 +96,7 @@ export function renderLoginView({
         el(
           'div',
           { className: 'banner banner-danger', role: 'alert' },
-          el('span', { textContent: 'Please enter your password.' }),
+          el('span', { textContent: 'Inserisci la tua password.' }),
         ),
       );
       passwordInput.focus();
@@ -101,7 +104,7 @@ export function renderLoginView({
     }
 
     submitBtn.disabled = true;
-    submitBtn.textContent = 'Signing in...';
+    submitBtn.textContent = 'Accesso in corso...';
 
     try {
       const data = await signIn(email, password);
@@ -131,7 +134,7 @@ export function renderLoginView({
     } finally {
       if (submitBtn.isConnected) {
         submitBtn.disabled = false;
-        submitBtn.textContent = 'Sign in';
+        submitBtn.textContent = 'Accedi';
       }
     }
   };
@@ -173,7 +176,7 @@ export function renderLoginView({
         el('h1', { className: 'page-title', textContent: CONFIG.APP_NAME }),
         el('p', {
           className: 'muted small',
-          textContent: 'Sign in with the credentials provided by your group administrator.',
+          textContent: "Accedi con le credenziali fornite dall'amministratore del gruppo.",
         }),
       ),
       alertSlot,
