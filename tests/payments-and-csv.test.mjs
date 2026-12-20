@@ -481,7 +481,7 @@ test('neutralizeCsvCell and escapeCsvField protect against formula injection and
   assert.equal(escapeCsvField('hello=world'), 'hello=world');
 });
 
-test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non-mutating deterministic sort, and neutralized payloads', () => {
+test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 12 headers, non-mutating deterministic sort, and neutralized payloads', () => {
   const event = {
     title: '=CMD("calc")',
     payment_enabled: true,
@@ -495,6 +495,7 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
       memberId: 'm-3',
       memberName: 'charlie',
       memberEmail: 'charlie@example.com',
+      participationResponse: 'pending',
       status: 'to_pay',
       note: '   =1+1',
     }),
@@ -502,6 +503,7 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
       memberId: 'm-2',
       memberName: 'Bob',
       memberEmail: 'z@example.com',
+      participationResponse: 'attending',
       payment: Object.freeze({
         method: 'paypal',
         amount_cents: 2550,
@@ -517,6 +519,7 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
       memberId: 'm-1',
       memberName: '+Alice',
       memberEmail: 'alice@example.com',
+      participationResponse: 'not_attending',
       method: 'physical',
       amountCents: 5,
       currency: 'EUR',
@@ -557,8 +560,9 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
 
   const expectedHeader = [
     'Evento',
-    'Nome membro',
-    'Email membro',
+    'Nome studente',
+    'Email studente',
+    'Partecipazione',
     'Metodo',
     'Importo',
     'Valuta',
@@ -577,19 +581,19 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
   // Deterministic sort order: '+Alice' ('+' = U+002B < 'b'), then 'bob' (a@example.com), then 'Bob' (z@example.com), then 'charlie'
   assert.equal(
     lines[1],
-    `"'=CMD(""calc"")",'+Alice,alice@example.com,Fisico,0.05,EUR,In attesa,${pendingAtAlice},,,'\tCash at desk`,
+    `"'=CMD(""calc"")",'+Alice,alice@example.com,Non partecipa,Fisico,0.05,EUR,In attesa,${pendingAtAlice},,,'\tCash at desk`,
   );
   assert.equal(
     lines[2],
-    `"'=CMD(""calc"")",bob,a@example.com,IBAN,0.00,EUR,Da pagare,,,,'-1+1`,
+    `"'=CMD(""calc"")",bob,a@example.com,,IBAN,0.00,EUR,Da pagare,,,,'-1+1`,
   );
   assert.equal(
     lines[3],
-    `"'=CMD(""calc"")",Bob,z@example.com,PayPal,25.50,USD,Pagato,${pendingAtBob},${confirmedAtBob},'@admin,"Paid, ""on time""\nConfirmed"`,
+    `"'=CMD(""calc"")",Bob,z@example.com,Partecipa,PayPal,25.50,USD,Pagato,${pendingAtBob},${confirmedAtBob},'@admin,"Paid, ""on time""\nConfirmed"`,
   );
   assert.equal(
     lines[4],
-    `"'=CMD(""calc"")",charlie,charlie@example.com,IBAN,15.00,EUR,Da pagare,,,,'   =1+1`,
+    `"'=CMD(""calc"")",charlie,charlie@example.com,In attesa,IBAN,15.00,EUR,Da pagare,,,,'   =1+1`,
   );
 
   // Empty rows fallback
@@ -599,10 +603,10 @@ test('buildEventPaymentsCsv outputs UTF-8 BOM, CRLF lines, exact 11 headers, non
   // 'all' payment method exports Italian label 'Tutti i metodi'
   const allCsv = buildEventPaymentsCsv(
     { title: 'Gita', payment_enabled: true, payment_method: 'all', payment_amount_cents: 2000, payment_currency: 'EUR' },
-    [{ memberId: 'm-9', memberName: 'Luca', memberEmail: 'luca@example.com', status: 'pending' }],
+    [{ memberId: 'm-9', memberName: 'Luca', memberEmail: 'luca@example.com', participationResponse: 'attending', status: 'pending' }],
   );
   const allLines = allCsv.slice(1).split('\r\n');
-  assert.equal(allLines[1], 'Gita,Luca,luca@example.com,Tutti i metodi,20.00,EUR,In attesa,,,,');
+  assert.equal(allLines[1], 'Gita,Luca,luca@example.com,Partecipa,Tutti i metodi,20.00,EUR,In attesa,,,,');
 });
 
 test('buildPaymentsCsvFilename slugifies accents/spaces/punctuation and falls back to evento-pagamenti.csv', () => {

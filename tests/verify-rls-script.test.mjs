@@ -96,6 +96,8 @@ function createMockSupabaseFetch({
   allowMemberPaperDelivered = false,
   allowSelfMarkPaid = false,
   allowDeactivatedMemberRead = false,
+  allowTeacherMutation = false,
+  allowCrossStudentParticipation = false,
 }) {
   const users = new Map();
   const profiles = new Map();
@@ -331,6 +333,17 @@ function createMockSupabaseFetch({
       return jsonResponse(200, true);
     }
 
+    // RPC: admin_storage_summary
+    if (method === 'POST' && pathname === '/rest/v1/rpc/admin_storage_summary') {
+      const isAdminOrService =
+        ctx.kind === 'service_role' ||
+        (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+      if (!isAdminOrService && !allowTeacherMutation) {
+        return jsonResponse(403, { message: 'Forbidden' });
+      }
+      return jsonResponse(200, [{ file_count: 0, total_bytes: 0 }]);
+    }
+
     // Storage: sign URL
     const signMatch = pathname.match(/^\/storage\/v1\/object\/sign\/event-documents\/(.+)$/);
     if (method === 'POST' && signMatch) {
@@ -408,9 +421,10 @@ function createMockSupabaseFetch({
           const isOwner =
             ctx.kind === 'user' &&
             ctx.profile.is_active === true &&
+            ctx.profile.role === 'member' &&
             ctx.user.id === pathMemberId &&
             isAssigned(ctx.user.id, pathEventId);
-          if (!isOwner) {
+          if (!isOwner && !(allowTeacherMutation && ctx.profile?.role === 'teacher')) {
             return jsonResponse(403, { error: 'Storage RLS violation' });
           }
 
@@ -444,6 +458,10 @@ function createMockSupabaseFetch({
         } else if (canReadUserScope(ctx)) {
           if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
             visible = [...profiles.values()];
+          } else if (ctx.profile.role === 'teacher') {
+            visible = [...profiles.values()].filter(
+              (p) => p.id === ctx.user.id || p.role === 'member',
+            );
           } else {
             visible = [...profiles.values()].filter((p) => p.id === ctx.user.id);
           }
@@ -473,7 +491,11 @@ function createMockSupabaseFetch({
         if (ctx.kind === 'service_role') {
           visible = [...events.values()];
         } else if (canReadUserScope(ctx)) {
-          if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
+          if (
+            ctx.profile.role === 'admin' ||
+            ctx.profile.role === 'teacher' ||
+            leakCrossMemberReads
+          ) {
             visible = [...events.values()];
           } else {
             visible = [...events.values()].filter((ev) => isAssigned(ctx.user.id, ev.id));
@@ -541,7 +563,11 @@ function createMockSupabaseFetch({
         if (ctx.kind === 'service_role') {
           visible = [...eventMembers];
         } else if (canReadUserScope(ctx)) {
-          if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
+          if (
+            ctx.profile.role === 'admin' ||
+            ctx.profile.role === 'teacher' ||
+            leakCrossMemberReads
+          ) {
             visible = [...eventMembers];
           } else {
             visible = eventMembers.filter((em) => em.member_id === ctx.user.id);
@@ -557,10 +583,16 @@ function createMockSupabaseFetch({
         if (!canAssign) {
           return jsonResponse(403, { message: 'Forbidden' });
         }
+        const targetProfile = profiles.get(body.member_id);
+        if (!targetProfile || targetProfile.role !== 'member') {
+          return jsonResponse(403, { message: 'Only student accounts can be assigned to events' });
+        }
         const link = {
           event_id: body.event_id,
           member_id: body.member_id,
           assigned_at: new Date().toISOString(),
+          participation_response: 'pending',
+          participation_responded_at: null,
         };
         eventMembers.push(link);
 
@@ -585,6 +617,48 @@ function createMockSupabaseFetch({
 
         return jsonResponse(201, [link]);
       }
+
+      if (method === 'PATCH') {
+        const matched = filterRows(eventMembers, url);
+        if (matched.length === 0) {
+          return jsonResponse(200, []);
+        }
+        const isAdminOrService =
+          ctx.kind === 'service_role' ||
+          (ctx.kind === 'user' && ctx.profile.is_active === true && ctx.profile.role === 'admin');
+        const updated = [];
+        for (const row of matched) {
+          if (!isAdminOrService) {
+            if (ctx.profile.role === 'teacher') {
+              if (!allowTeacherMutation) {
+                return jsonResponse(403, { message: 'Teachers are read-only' });
+              }
+            } else {
+              const isSelf =
+                ctx.kind === 'user' &&
+                ctx.profile.is_active === true &&
+                ctx.profile.role === 'member' &&
+                row.member_id === ctx.user.id;
+              if (!isSelf && !allowCrossStudentParticipation) {
+                return jsonResponse(403, { message: 'Forbidden event membership update' });
+              }
+              if (
+                body.participation_response !== 'attending' &&
+                body.participation_response !== 'not_attending'
+              ) {
+                return jsonResponse(403, {
+                  message: 'Students may only set participation to attending or not_attending',
+                });
+              }
+            }
+          }
+          row.participation_response = body.participation_response;
+          row.participation_responded_at =
+            body.participation_response === 'pending' ? null : new Date().toISOString();
+          updated.push({ ...row });
+        }
+        return jsonResponse(200, updated);
+      }
     }
 
     // REST: document_requirements
@@ -594,7 +668,11 @@ function createMockSupabaseFetch({
         if (ctx.kind === 'service_role') {
           visible = [...requirements.values()];
         } else if (canReadUserScope(ctx)) {
-          if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
+          if (
+            ctx.profile.role === 'admin' ||
+            ctx.profile.role === 'teacher' ||
+            leakCrossMemberReads
+          ) {
             visible = [...requirements.values()];
           } else {
             visible = [...requirements.values()].filter((req) =>
@@ -628,7 +706,11 @@ function createMockSupabaseFetch({
         if (ctx.kind === 'service_role') {
           visible = [...uploads.values()];
         } else if (canReadUserScope(ctx)) {
-          if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
+          if (
+            ctx.profile.role === 'admin' ||
+            ctx.profile.role === 'teacher' ||
+            leakCrossMemberReads
+          ) {
             visible = [...uploads.values()];
           } else {
             visible = [...uploads.values()].filter((u) => u.member_id === ctx.user.id);
@@ -749,7 +831,11 @@ function createMockSupabaseFetch({
         if (ctx.kind === 'service_role') {
           visible = [...payments.values()];
         } else if (canReadUserScope(ctx)) {
-          if (ctx.profile.role === 'admin' || leakCrossMemberReads) {
+          if (
+            ctx.profile.role === 'admin' ||
+            ctx.profile.role === 'teacher' ||
+            leakCrossMemberReads
+          ) {
             visible = [...payments.values()];
           } else {
             visible = [...payments.values()].filter((p) => p.member_id === ctx.user.id);
@@ -899,7 +985,7 @@ test('Happy path 1: fresh DB (0 admins) + sb_publishable_/sb_secret_ keys + Edge
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 17);
+  assert.equal(summary.results.length, 19);
   assert.equal(
     summary.results.every((r) => r.ok === true && r.skipped === false),
     true,
@@ -920,9 +1006,9 @@ test('Happy path 1: fresh DB (0 admins) + sb_publishable_/sb_secret_ keys + Edge
   assert.equal(joinedDetails.includes(MODERN_SECRET_KEY), false);
   assert.equal(joinedDetails.includes(MODERN_PUBLIC_KEY), false);
 
-  // Temp admin + Member A + Member B + event + storage all cleaned up in finally
-  assert.equal(mock.state.createdUserIds.length, 3);
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  // Temp admin + Member A + Member B + Teacher + event + storage all cleaned up in finally
+  assert.equal(mock.state.createdUserIds.length, 4);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.deletedEventIds.length, 2);
   assert.equal(mock.state.deletedStoragePaths.length, 1);
   assert.equal(mock.state.users.size, 0);
@@ -959,7 +1045,7 @@ test('Happy path 2: existing admin without ADMIN_EMAIL/ADMIN_PASSWORD + legacy J
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 17);
+  assert.equal(summary.results.length, 19);
 
   const check10a = summary.results.find((r) => r.id === '10a');
   const check10b = summary.results.find((r) => r.id === '10b');
@@ -985,9 +1071,9 @@ test('Happy path 2: existing admin without ADMIN_EMAIL/ADMIN_PASSWORD + legacy J
     }
   }
 
-  // Pre-existing real admin must NOT be deleted; only Member A & B are created and deleted
-  assert.equal(mock.state.createdUserIds.length, 2);
-  assert.equal(mock.state.deletedUserIds.length, 2);
+  // Pre-existing real admin must NOT be deleted; only Member A, B & Teacher are created and deleted
+  assert.equal(mock.state.createdUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 3);
   assert.equal(mock.state.deletedUserIds.includes(existingAdmin.id), false);
   assert.equal(mock.state.users.has(existingAdmin.id), true);
   assert.equal(mock.state.profiles.has(existingAdmin.id), true);
@@ -1021,7 +1107,7 @@ test('Happy path 3: existing admin WITH ADMIN_EMAIL/ADMIN_PASSWORD runs Check 10
   });
 
   assert.equal(summary.passed, true);
-  assert.equal(summary.results.length, 17);
+  assert.equal(summary.results.length, 19);
 
   const check10a = summary.results.find((r) => r.id === '10a');
   assert.equal(check10a?.skipped, false);
@@ -1031,9 +1117,9 @@ test('Happy path 3: existing admin WITH ADMIN_EMAIL/ADMIN_PASSWORD runs Check 10
     true,
   );
 
-  // Real admin preserved; only Member A & B deleted
-  assert.equal(mock.state.createdUserIds.length, 2);
-  assert.equal(mock.state.deletedUserIds.length, 2);
+  // Real admin preserved; only Member A, B & Teacher deleted
+  assert.equal(mock.state.createdUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 3);
   assert.equal(mock.state.deletedUserIds.includes(existingAdmin.id), false);
   assert.equal(mock.state.users.has(existingAdmin.id), true);
   assert.equal(mock.state.profiles.has(existingAdmin.id), true);
@@ -1060,7 +1146,7 @@ test('Regression: cross-member DB leak fails Check 3 and still cleans up all tem
   const check3 = summary.results.find((r) => r.id === 3);
   assert.equal(check3?.ok, false);
 
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.storageObjects.size, 0);
@@ -1085,7 +1171,7 @@ test('Regression: self-approve upload allowed fails Check 8 and still cleans up 
   const check8 = summary.results.find((r) => r.id === 8);
   assert.equal(check8?.ok, false);
 
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.storageObjects.size, 0);
@@ -1110,7 +1196,7 @@ test('Regression: self-mark-paid allowed fails Check 9 and still cleans up all t
   const check9 = summary.results.find((r) => r.id === 9);
   assert.equal(check9?.ok, false);
 
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.storageObjects.size, 0);
@@ -1135,7 +1221,7 @@ test('Regression: deactivated Member A still able to read own data fails Check 1
   const check11 = summary.results.find((r) => r.id === 11);
   assert.equal(check11?.ok, false);
 
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.storageObjects.size, 0);
@@ -1160,7 +1246,7 @@ test('Regression: member inserting paper_delivered fails Check 8b and still clea
   const check8b = summary.results.find((r) => r.id === '8b');
   assert.equal(check8b?.ok, false);
 
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.users.size, 0);
   assert.equal(mock.state.events.size, 0);
   assert.equal(mock.state.uploads.size, 0);
@@ -1185,6 +1271,40 @@ test('Regression: leaking event_emails/event_email_logs fails Check 13a and clea
   assert.equal(summary.passed, false);
   const check13a = summary.results.find((r) => r.id === '13a');
   assert.equal(check13a?.ok, false);
-  assert.equal(mock.state.deletedUserIds.length, 3);
+  assert.equal(mock.state.deletedUserIds.length, 4);
   assert.equal(mock.state.events.size, 0);
+});
+
+test('Regression: Teacher write/storage/RPC access fails Check 14 and cross-student participation fails Check 15', async () => {
+  const mockTeacher = createMockSupabaseFetch({
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    allowTeacherMutation: true,
+  });
+  const summaryTeacher = await runRlsVerificationSuite({
+    supabaseUrl: 'https://mock.supabase.local',
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    fetchImpl: mockTeacher.fetchImpl,
+    logger: SILENT_LOGGER,
+  });
+  assert.equal(summaryTeacher.passed, false);
+  assert.equal(summaryTeacher.results.find((r) => r.id === 14)?.ok, false);
+  assert.equal(mockTeacher.state.deletedUserIds.length, 4);
+
+  const mockCross = createMockSupabaseFetch({
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    allowCrossStudentParticipation: true,
+  });
+  const summaryCross = await runRlsVerificationSuite({
+    supabaseUrl: 'https://mock.supabase.local',
+    publicKey: MODERN_PUBLIC_KEY,
+    secretKey: MODERN_SECRET_KEY,
+    fetchImpl: mockCross.fetchImpl,
+    logger: SILENT_LOGGER,
+  });
+  assert.equal(summaryCross.passed, false);
+  assert.equal(summaryCross.results.find((r) => r.id === 15)?.ok, false);
+  assert.equal(mockCross.state.deletedUserIds.length, 4);
 });

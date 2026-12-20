@@ -126,6 +126,15 @@ function normalizeUuid(raw) {
   return UUID_RE.test(id) ? id : null;
 }
 
+function normalizeManagedRole(raw, { defaultRole = null } = {}) {
+  if (raw === undefined || raw === null) return defaultRole;
+  if (typeof raw !== 'string') return null;
+  const role = raw.trim().toLowerCase();
+  if (role === '') return defaultRole;
+  if (role === 'member' || role === 'teacher') return role;
+  return null;
+}
+
 function isDuplicateEmailError(err) {
   if (!err) return false;
   const code = String(err.code || '').toLowerCase();
@@ -194,12 +203,16 @@ async function runWithCredentialGrant(supabaseAdmin, userId, fn) {
 async function handleCreateMember({ body, supabaseAdmin, cryptoObj, origin }) {
   const email = normalizeEmail(body.email);
   const fullName = normalizeFullName(body.full_name);
+  const role = normalizeManagedRole(body.role, { defaultRole: 'member' });
 
   if (!email) {
     return jsonResponse(400, { error: 'Valid email (<= 254 chars) is required' }, origin);
   }
   if (!fullName) {
     return jsonResponse(400, { error: 'full_name must be 1..120 characters' }, origin);
+  }
+  if (!role) {
+    return jsonResponse(400, { error: "role must be 'member' or 'teacher'" }, origin);
   }
 
   const password = generateSecurePassword(16, cryptoObj);
@@ -230,7 +243,7 @@ async function handleCreateMember({ body, supabaseAdmin, cryptoObj, origin }) {
         id: createdUserId,
         email,
         full_name: fullName,
-        role: 'member',
+        role,
         is_active: true,
         archived_at: null,
       },
@@ -276,8 +289,32 @@ async function handleUpdateMember({ body, supabaseAdmin, origin }) {
   if (!existing) {
     return jsonResponse(404, { error: 'Member not found' }, origin);
   }
-  if (existing.role !== 'member') {
-    return jsonResponse(403, { error: 'Forbidden: target account is not a member' }, origin);
+  if (existing.role !== 'member' && existing.role !== 'teacher') {
+    return jsonResponse(403, { error: 'Forbidden: target account is not a member or teacher' }, origin);
+  }
+
+  const nextRole = normalizeManagedRole(body.role, { defaultRole: existing.role });
+  if (!nextRole) {
+    return jsonResponse(400, { error: "role must be 'member' or 'teacher'" }, origin);
+  }
+
+  if (existing.role === 'member' && nextRole === 'teacher') {
+    const { data: assignedRows, error: assignedError } = await supabaseAdmin
+      .from('event_members')
+      .select('event_id')
+      .eq('member_id', userId)
+      .limit(1);
+
+    if (assignedError) {
+      return jsonResponse(500, { error: 'Failed to check student event assignments' }, origin);
+    }
+    if (Array.isArray(assignedRows) && assignedRows.length > 0) {
+      return jsonResponse(
+        409,
+        { error: 'Cannot change role to teacher while student is assigned to events' },
+        origin,
+      );
+    }
   }
 
   if (email !== String(existing.email || '').trim().toLowerCase()) {
@@ -310,6 +347,7 @@ async function handleUpdateMember({ body, supabaseAdmin, origin }) {
     .update({
       full_name: fullName,
       email,
+      ...(nextRole !== existing.role ? { role: nextRole } : {}),
     })
     .eq('id', userId)
     .select(PROFILE_SELECT_COLS)
@@ -338,8 +376,8 @@ async function handleResetPassword({ body, supabaseAdmin, cryptoObj, origin }) {
   if (!existing) {
     return jsonResponse(404, { error: 'Member not found' }, origin);
   }
-  if (existing.role !== 'member') {
-    return jsonResponse(403, { error: 'Forbidden: target account is not a member' }, origin);
+  if (existing.role !== 'member' && existing.role !== 'teacher') {
+    return jsonResponse(403, { error: 'Forbidden: target account is not a member or teacher' }, origin);
   }
 
   const password = generateSecurePassword(16, cryptoObj);
@@ -390,8 +428,8 @@ async function handleSetMemberActive({ body, callerId, supabaseAdmin, origin }) 
   if (!existing) {
     return jsonResponse(404, { error: 'Member not found' }, origin);
   }
-  if (existing.role !== 'member') {
-    return jsonResponse(403, { error: 'Forbidden: target account is not a member' }, origin);
+  if (existing.role !== 'member' && existing.role !== 'teacher') {
+    return jsonResponse(403, { error: 'Forbidden: target account is not a member or teacher' }, origin);
   }
 
   const isActive = body.is_active;

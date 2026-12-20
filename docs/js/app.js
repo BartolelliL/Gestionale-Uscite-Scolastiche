@@ -18,6 +18,10 @@ import {
 } from './views/admin-events.js';
 import { renderLoginView } from './views/login.js';
 import { renderMemberDashboardView } from './views/member-dashboard.js';
+import {
+  renderTeacherEventDetailView,
+  renderTeacherEventsView,
+} from './views/teacher-events.js';
 
 const appRoot = document.getElementById('app');
 
@@ -131,20 +135,29 @@ function renderCurrentRoute() {
     return;
   }
 
-  const isAdmin = state.profile.role === 'admin';
+  const role = state.profile.role || 'member';
+  const roleHome =
+    role === 'admin' ? '#/admin' : role === 'teacher' ? '#/teacher' : '#/dashboard';
 
   // Guard 2: Home or login when authenticated redirects to role home
   if (route === 'home' || route === 'login') {
-    const target = isAdmin ? '#/admin' : '#/dashboard';
-    if (window.location.hash !== target) {
-      navigate(target);
+    if (window.location.hash !== roleHome) {
+      navigate(roleHome);
       return;
     }
   }
 
-  // Guard 3: Non-admin members cannot access #/admin* routes
-  if (!isAdmin && route.startsWith('admin')) {
-    navigate('#/dashboard');
+  // Guard 3: Strict per-role route isolation
+  if (route.startsWith('admin') && role !== 'admin') {
+    navigate(roleHome);
+    return;
+  }
+  if (route.startsWith('teacher') && role !== 'teacher') {
+    navigate(roleHome);
+    return;
+  }
+  if (route === 'member-dashboard' && role !== 'member') {
+    navigate(roleHome);
     return;
   }
 
@@ -165,6 +178,15 @@ function renderCurrentRoute() {
       break;
     case 'admin-event-detail':
       viewNode = renderAdminEventDetailView({
+        eventId: params.id,
+        profile: state.profile,
+      });
+      break;
+    case 'teacher-events':
+      viewNode = renderTeacherEventsView({ profile: state.profile });
+      break;
+    case 'teacher-event-detail':
+      viewNode = renderTeacherEventDetailView({
         eventId: params.id,
         profile: state.profile,
       });

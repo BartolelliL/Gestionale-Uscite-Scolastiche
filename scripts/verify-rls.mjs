@@ -104,8 +104,9 @@ function printSummary(results, passed, logger) {
 }
 
 /**
- * Runs the 17-check live RLS, Storage, Email Table & Edge Function isolation verification suite
- * against a Supabase project (or mock server) and always removes all disposable state.
+ * Runs the 19-check live RLS, Storage, Email Table, Teacher Read-Only, Student Participation
+ * & Edge Function isolation verification suite against a Supabase project (or mock server)
+ * and always removes all disposable state.
  */
 export async function runRlsVerificationSuite({
   supabaseUrl,
@@ -128,6 +129,8 @@ export async function runRlsVerificationSuite({
   const memberAPassword = makeStrongPassword();
   const memberBEmail = `rls-member-b-${hex}@example.com`;
   const memberBPassword = makeStrongPassword();
+  const teacherEmail = `rls-teacher-${hex}@example.com`;
+  const teacherPassword = makeStrongPassword();
 
   const secretsToRedact = [
     publicKey,
@@ -135,6 +138,7 @@ export async function runRlsVerificationSuite({
     tempAdminPassword,
     memberAPassword,
     memberBPassword,
+    teacherPassword,
   ];
   if (typeof adminPassword === 'string' && adminPassword.length > 0) {
     secretsToRedact.push(adminPassword);
@@ -151,8 +155,10 @@ export async function runRlsVerificationSuite({
   let adminToken = null;
   let memberAId = null;
   let memberBId = null;
+  let teacherId = null;
   let accessTokenA = null;
   let accessTokenB = null;
+  let accessTokenTeacher = null;
   let eventId = null;
   let reqId = null;
   let paymentId = null;
@@ -437,7 +443,7 @@ export async function runRlsVerificationSuite({
       }
     }
 
-    // Setup 2: Create Member A and Member B and log both in
+    // Setup 2: Create Member A, Member B, and Teacher and log all three in
     const createMemberARes = await apiRequest(fetchImpl, baseUrl, '/auth/v1/admin/users', {
       method: 'POST',
       headers: buildKeyHeaders(secretKey),
@@ -474,20 +480,66 @@ export async function runRlsVerificationSuite({
       );
     }
 
-    const [loginARes, loginBRes] = await Promise.all([
+    const createTeacherRes = await apiRequest(fetchImpl, baseUrl, '/auth/v1/admin/users', {
+      method: 'POST',
+      headers: buildKeyHeaders(secretKey),
+      body: {
+        email: teacherEmail,
+        password: teacherPassword,
+        email_confirm: true,
+        user_metadata: { full_name: `RLS Teacher ${hex}` },
+      },
+      secrets: secretsToRedact,
+    });
+    teacherId = createTeacherRes.data?.id ?? createTeacherRes.data?.user?.id ?? null;
+    if (!createTeacherRes.ok || !teacherId) {
+      throw new Error(
+        `Setup failed creating Teacher (HTTP ${createTeacherRes.status}${createTeacherRes.detail ? `: ${createTeacherRes.detail}` : ''})`,
+      );
+    }
+
+    const promoteTeacherRes = await apiRequest(
+      fetchImpl,
+      baseUrl,
+      `/rest/v1/profiles?id=eq.${teacherId}`,
+      {
+        method: 'PATCH',
+        headers: { ...buildKeyHeaders(secretKey), Prefer: 'return=representation' },
+        body: { role: 'teacher', full_name: `RLS Teacher ${hex}` },
+        secrets: secretsToRedact,
+      },
+    );
+    if (!promoteTeacherRes.ok || firstRow(promoteTeacherRes.data)?.role !== 'teacher') {
+      throw new Error(
+        `Setup failed assigning teacher role (HTTP ${promoteTeacherRes.status}${promoteTeacherRes.detail ? `: ${promoteTeacherRes.detail}` : ''})`,
+      );
+    }
+
+    const [loginARes, loginBRes, loginTeacherRes] = await Promise.all([
       loginWithPassword(memberAEmail, memberAPassword),
       loginWithPassword(memberBEmail, memberBPassword),
+      loginWithPassword(teacherEmail, teacherPassword),
     ]);
     accessTokenA = loginARes.data?.access_token ?? null;
     accessTokenB = loginBRes.data?.access_token ?? null;
+    accessTokenTeacher = loginTeacherRes.data?.access_token ?? null;
     if (accessTokenA) secretsToRedact.push(accessTokenA);
     if (accessTokenB) secretsToRedact.push(accessTokenB);
+    if (accessTokenTeacher) secretsToRedact.push(accessTokenTeacher);
     if (loginARes.data?.refresh_token) secretsToRedact.push(loginARes.data.refresh_token);
     if (loginBRes.data?.refresh_token) secretsToRedact.push(loginBRes.data.refresh_token);
+    if (loginTeacherRes.data?.refresh_token) secretsToRedact.push(loginTeacherRes.data.refresh_token);
 
-    if (loginARes.status !== 200 || !accessTokenA || loginBRes.status !== 200 || !accessTokenB) {
+    if (
+      loginARes.status !== 200 ||
+      !accessTokenA ||
+      loginBRes.status !== 200 ||
+      !accessTokenB ||
+      loginTeacherRes.status !== 200 ||
+      !accessTokenTeacher
+    ) {
       throw new Error(
-        `Setup failed signing in test members (A=${loginARes.status}, B=${loginBRes.status})`,
+        `Setup failed signing in test users (A=${loginARes.status}, B=${loginBRes.status}, T=${loginTeacherRes.status})`,
       );
     }
 
@@ -1545,9 +1597,283 @@ export async function runRlsVerificationSuite({
       );
     }
 
-    // Probe Check 12 and Email Security Checks 13a/13b while Member A is still active/unbanned
+    // Probe Check 12, Email Security Checks 13a/13b, Check 14 (Teacher read-only), and Check 15 (Participation) while Member A is still active
     const check12Result = await runEdgeFunctionCheck(accessTokenA);
     const emailChecks = await runEmailSecurityChecks(accessTokenA);
+
+    // 14. Teacher read-only isolation (reads event/students/docs/payments; blocked from emails, Storage, admin profiles, writes, RPC/functions)
+    let check14Result;
+    {
+      const headersT = buildKeyHeaders(publicKey, accessTokenTeacher);
+      const headersTRep = { ...headersT, Prefer: 'return=representation' };
+      const [
+        tEventsRes,
+        tMembersRes,
+        tReqsRes,
+        tUploadsRes,
+        tPaymentsRes,
+        tStudentProfRes,
+        tAdminProfRes,
+        tEmailsRes,
+        tEmailLogsRes,
+        tStorageSignRes,
+        tStorageUploadRes,
+        tStorageSummaryRes,
+        tAdminMembersFnRes,
+        tSendEmailsFnRes,
+        tCreateEventRes,
+        tUpdateEventMemberRes,
+        tUpdateUploadRes,
+        tUpdatePaymentRes,
+      ] = await Promise.all([
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/events?id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/event_members?event_id=eq.${eventId}&select=event_id,member_id,participation_response`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/document_requirements?event_id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/document_uploads?event_id=eq.${eventId}&select=id,status`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/payments?event_id=eq.${eventId}&select=id,status`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/profiles?id=eq.${memberAId}&select=id,role`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/profiles?role=eq.admin&select=id,role`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/event_emails?event_id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/event_email_logs?event_id=eq.${eventId}&select=id`, {
+          method: 'GET',
+          headers: headersT,
+          secrets: secretsToRedact,
+        }),
+        uploadedFilePath
+          ? apiRequest(
+              fetchImpl,
+              baseUrl,
+              `/storage/v1/object/sign/event-documents/${uploadedFilePath}`,
+              {
+                method: 'POST',
+                headers: headersT,
+                body: { expiresIn: 60 },
+                secrets: secretsToRedact,
+              },
+            )
+          : Promise.resolve({ ok: false, status: 403, data: null }),
+        apiRequest(
+          fetchImpl,
+          baseUrl,
+          `/storage/v1/object/event-documents/${eventId}/${teacherId}/${reqId}/${randomUUID().toLowerCase()}.pdf`,
+          {
+            method: 'POST',
+            headers: { ...headersT, 'Content-Type': 'application/pdf' },
+            body: SAMPLE_PDF_BYTES,
+            secrets: secretsToRedact,
+          },
+        ),
+        apiRequest(fetchImpl, baseUrl, '/rest/v1/rpc/admin_storage_summary', {
+          method: 'POST',
+          headers: headersT,
+          body: {},
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, '/functions/v1/admin-members', {
+          method: 'POST',
+          headers: headersT,
+          body: { action: 'create_member', email: `t-probe-${hex}@example.com`, full_name: 'Blocked' },
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, '/functions/v1/send-event-emails', {
+          method: 'POST',
+          headers: headersT,
+          body: { action: 'process_due' },
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, '/rest/v1/events', {
+          method: 'POST',
+          headers: headersTRep,
+          body: {
+            title: `Teacher Blocked Event ${hex}`,
+            description: '',
+            deadline: new Date(Date.now() + 86400000).toISOString(),
+            payment_enabled: false,
+          },
+          secrets: secretsToRedact,
+        }),
+        apiRequest(fetchImpl, baseUrl, `/rest/v1/event_members?event_id=eq.${eventId}&member_id=eq.${memberAId}`, {
+          method: 'PATCH',
+          headers: headersTRep,
+          body: { participation_response: 'not_attending' },
+          secrets: secretsToRedact,
+        }),
+        uploadId
+          ? apiRequest(fetchImpl, baseUrl, `/rest/v1/document_uploads?id=eq.${uploadId}`, {
+              method: 'PATCH',
+              headers: headersTRep,
+              body: { status: 'rejected', review_note: 'teacher spoof' },
+              secrets: secretsToRedact,
+            })
+          : Promise.resolve({ ok: false, status: 403, data: null }),
+        paymentId
+          ? apiRequest(fetchImpl, baseUrl, `/rest/v1/payments?id=eq.${paymentId}`, {
+              method: 'PATCH',
+              headers: headersTRep,
+              body: { status: 'paid' },
+              secrets: secretsToRedact,
+            })
+          : Promise.resolve({ ok: false, status: 403, data: null }),
+      ]);
+
+      const unexpectedTeacherEventId = firstRow(tCreateEventRes.data)?.id ?? null;
+      if (unexpectedTeacherEventId) extraEventIds.push(unexpectedTeacherEventId);
+
+      const fnAdminBlocked = tAdminMembersFnRes.status === 403 || tAdminMembersFnRes.status === 404;
+      const fnEmailBlocked = tSendEmailsFnRes.status === 403 || tSendEmailsFnRes.status === 404;
+
+      const ok14 =
+        tEventsRes.status === 200 &&
+        Array.isArray(tEventsRes.data) &&
+        tEventsRes.data.length === 1 &&
+        tMembersRes.status === 200 &&
+        Array.isArray(tMembersRes.data) &&
+        tMembersRes.data.length >= 1 &&
+        tReqsRes.status === 200 &&
+        Array.isArray(tReqsRes.data) &&
+        tReqsRes.data.length >= 1 &&
+        tUploadsRes.status === 200 &&
+        Array.isArray(tUploadsRes.data) &&
+        tUploadsRes.data.length >= 1 &&
+        tPaymentsRes.status === 200 &&
+        Array.isArray(tPaymentsRes.data) &&
+        tPaymentsRes.data.length >= 1 &&
+        tStudentProfRes.status === 200 &&
+        firstRow(tStudentProfRes.data)?.id === memberAId &&
+        isBlockedRead(tAdminProfRes) &&
+        isBlockedRead(tEmailsRes) &&
+        isBlockedRead(tEmailLogsRes) &&
+        !tStorageSignRes.ok &&
+        !tStorageUploadRes.ok &&
+        !tStorageSummaryRes.ok &&
+        fnAdminBlocked &&
+        fnEmailBlocked &&
+        isBlockedMutation(tCreateEventRes) &&
+        isBlockedMutation(tUpdateEventMemberRes) &&
+        isBlockedMutation(tUpdateUploadRes) &&
+        isBlockedMutation(tUpdatePaymentRes);
+
+      check14Result = {
+        ok: ok14,
+        skipped: false,
+        detail: ok14
+          ? `Reads OK (events/students/docs/payments); blocked emails=${tEmailsRes.status}/${tEmailLogsRes.status}, storage=${tStorageSignRes.status}/${tStorageUploadRes.status}, writes=${tCreateEventRes.status}/${tUpdateUploadRes.status}/${tUpdatePaymentRes.status}`
+          : `reads=${tEventsRes.status}/${tMembersRes.status}/${tUploadsRes.status}/${tPaymentsRes.status}/${tStudentProfRes.status}, adminProf=${tAdminProfRes.status}, emails=${tEmailsRes.status}/${tEmailLogsRes.status}, storage=${tStorageSignRes.status}/${tStorageUploadRes.status}, rpc=${tStorageSummaryRes.status}, writes=${tCreateEventRes.status}/${tUpdateEventMemberRes.status}/${tUpdateUploadRes.status}/${tUpdatePaymentRes.status}`,
+      };
+    }
+
+    // 15. Student participation updates & Teacher assignment guard
+    let check15Result;
+    {
+      const headersARep = { ...buildKeyHeaders(publicKey, accessTokenA), Prefer: 'return=representation' };
+      const headersBRep = { ...buildKeyHeaders(publicKey, accessTokenB), Prefer: 'return=representation' };
+
+      const [attendRes, declineRes, pendingRes, crossStudentRes, assignTeacherRes] =
+        await Promise.all([
+          apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/event_members?event_id=eq.${eventId}&member_id=eq.${memberAId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { participation_response: 'attending' },
+              secrets: secretsToRedact,
+            },
+          ),
+          apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/event_members?event_id=eq.${eventId}&member_id=eq.${memberAId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { participation_response: 'not_attending' },
+              secrets: secretsToRedact,
+            },
+          ),
+          apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/event_members?event_id=eq.${eventId}&member_id=eq.${memberAId}`,
+            {
+              method: 'PATCH',
+              headers: headersARep,
+              body: { participation_response: 'pending' },
+              secrets: secretsToRedact,
+            },
+          ),
+          apiRequest(
+            fetchImpl,
+            baseUrl,
+            `/rest/v1/event_members?event_id=eq.${eventId}&member_id=eq.${memberAId}`,
+            {
+              method: 'PATCH',
+              headers: headersBRep,
+              body: { participation_response: 'attending' },
+              secrets: secretsToRedact,
+            },
+          ),
+          apiRequest(fetchImpl, baseUrl, '/rest/v1/event_members', {
+            method: 'POST',
+            headers: seedHeaders,
+            body: { event_id: eventId, member_id: teacherId },
+            secrets: secretsToRedact,
+          }),
+        ]);
+
+      const attendRow = firstRow(attendRes.data);
+      const declineRow = firstRow(declineRes.data);
+      const ok15 =
+        attendRes.ok &&
+        attendRow?.participation_response === 'attending' &&
+        Boolean(attendRow?.participation_responded_at) &&
+        declineRes.ok &&
+        declineRow?.participation_response === 'not_attending' &&
+        isBlockedMutation(pendingRes) &&
+        isBlockedMutation(crossStudentRes) &&
+        isBlockedMutation(assignTeacherRes);
+
+      check15Result = {
+        ok: ok15,
+        skipped: false,
+        detail: ok15
+          ? `attending=${attendRes.status}, not_attending=${declineRes.status}, pendingBlocked=${pendingRes.status}, crossStudent=${crossStudentRes.status}, assignTeacher=${assignTeacherRes.status}`
+          : `attend=${attendRes.status}(${attendRow?.participation_response}), decline=${declineRes.status}(${declineRow?.participation_response}), pending=${pendingRes.status}, cross=${crossStudentRes.status}, assignTeacher=${assignTeacherRes.status}`,
+      };
+    }
 
     // 11. Deactivated Member A is immediately blocked from reading own rows with unexpired accessTokenA
     {
@@ -1643,6 +1969,24 @@ export async function runRlsVerificationSuite({
       emailChecks.check13b.detail,
       emailChecks.check13b.skipped,
     );
+
+    // 14. Teacher read-only isolation
+    record(
+      14,
+      'Teacher reads events/students/docs/payments; blocked from emails, Storage, admin profiles, writes & RPCs',
+      check14Result.ok,
+      check14Result.detail,
+      check14Result.skipped,
+    );
+
+    // 15. Student participation updates & Teacher assignment guard
+    record(
+      15,
+      'Student A sets attending/not_attending; pending, cross-student spoof & teacher assignment blocked',
+      check15Result.ok,
+      check15Result.detail,
+      check15Result.skipped,
+    );
   } finally {
     // Cleanup in reverse dependency order (best-effort)
     for (const objectPath of uploadedPaths) {
@@ -1670,7 +2014,7 @@ export async function runRlsVerificationSuite({
       }
     }
 
-    const membersToDelete = [memberAId, memberBId, ...extraUserIds].filter(Boolean);
+    const membersToDelete = [memberAId, memberBId, teacherId, ...extraUserIds].filter(Boolean);
     for (const uid of membersToDelete) {
       try {
         await apiRequest(fetchImpl, baseUrl, `/auth/v1/admin/users/${uid}`, {

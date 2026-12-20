@@ -29,6 +29,17 @@ export function parseHash(hash) {
   if (path === '/admin/members') {
     return { route: 'admin-members', params: {} };
   }
+  if (path === '/teacher') {
+    return { route: 'teacher-events', params: {} };
+  }
+
+  const teacherDetailMatch = path.match(/^\/teacher\/events\/([^/]+)$/);
+  if (teacherDetailMatch) {
+    return {
+      route: 'teacher-event-detail',
+      params: { id: safeDecode(teacherDetailMatch[1]) },
+    };
+  }
 
   const editMatch = path.match(/^\/admin\/events\/([^/]+)\/edit$/);
   if (editMatch) {

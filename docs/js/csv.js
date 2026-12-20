@@ -4,8 +4,9 @@ const FORMULA_INJECTION_RE = /^(?:[\t\r]|[\s]*[=+\-@])/;
 
 const CSV_HEADERS = [
   'Evento',
-  'Nome membro',
-  'Email membro',
+  'Nome studente',
+  'Email studente',
+  'Partecipazione',
   'Metodo',
   'Importo',
   'Valuta',
@@ -15,6 +16,12 @@ const CSV_HEADERS = [
   'Confermato da',
   'Note',
 ];
+
+const PARTICIPATION_LABELS = {
+  attending: 'Partecipa',
+  not_attending: 'Non partecipa',
+  pending: 'In attesa',
+};
 
 const METHOD_LABELS = {
   paypal: 'PayPal',
@@ -138,12 +145,17 @@ export function buildEventPaymentsCsv(event, rows = []) {
       payment?.marked_by_name ??
       payment?.marked_by ??
       '';
+    const rawParticipation = String(
+      row?.participationResponse ?? row?.participation_response ?? '',
+    ).toLowerCase();
+    const participation = PARTICIPATION_LABELS[rawParticipation] ?? '';
     const note = payment?.note ?? row?.note ?? '';
 
     const cells = [
       eventTitle,
       resolveMemberName(row),
       resolveMemberEmail(row),
+      participation,
       method,
       formatAmountFromCents(amountCents),
       currency,

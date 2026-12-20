@@ -85,6 +85,15 @@ test('parseHash resolves all defined routes, params, query strings, trailing sla
   assert.deepEqual(parseHash('#/admin'), { route: 'admin-events', params: {} });
   assert.deepEqual(parseHash('#/admin/events/new'), { route: 'admin-event-form', params: {} });
   assert.deepEqual(parseHash('#/admin/members'), { route: 'admin-members', params: {} });
+  assert.deepEqual(parseHash('#/teacher'), { route: 'teacher-events', params: {} });
+  assert.deepEqual(parseHash('#/teacher/events/evt-789'), {
+    route: 'teacher-event-detail',
+    params: { id: 'evt-789' },
+  });
+  assert.deepEqual(parseHash('#/teacher/events/evt%20789/'), {
+    route: 'teacher-event-detail',
+    params: { id: 'evt 789' },
+  });
 
   assert.deepEqual(parseHash('#/admin/events/evt-123/edit'), {
     route: 'admin-event-form',

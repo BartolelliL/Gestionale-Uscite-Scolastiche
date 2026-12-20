@@ -30,6 +30,7 @@ function createMockSupabaseAdmin({
   tokens = {},
   profiles = {},
   users = {},
+  eventMembers = [],
   hooks = {},
   omitMaybeSingle = false,
 } = {}) {
@@ -41,6 +42,7 @@ function createMockSupabaseAdmin({
   const userMap = new Map(
     Object.entries(users).map(([id, usr]) => [id.toLowerCase(), { ...usr }]),
   );
+  const eventMemberRows = eventMembers.map((r) => ({ ...r }));
 
   const supabaseAdmin = {
     calls,
@@ -127,6 +129,25 @@ function createMockSupabaseAdmin({
       return { data: null, error: null };
     },
     from(table) {
+      if (table === 'event_members') {
+        return {
+          select(columns) {
+            return {
+              eq(col, value) {
+                return {
+                  async limit(n) {
+                    calls.push({ op: 'event_members.select', columns, eq: { [col]: value }, limit: n });
+                    const matched = eventMemberRows
+                      .filter((r) => String(r[col] || '').toLowerCase() === String(value).toLowerCase())
+                      .slice(0, n);
+                    return { data: matched, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
       assert.equal(table, 'profiles');
       return {
         select(columns) {
@@ -283,6 +304,7 @@ function createStandardMock(overrides = {}) {
       [MEMBER_ID]: { id: MEMBER_ID, email: memberProfile.email },
       ...overrides.users,
     },
+    eventMembers: overrides.eventMembers,
     hooks: overrides.hooks,
     omitMaybeSingle: overrides.omitMaybeSingle,
   });
@@ -906,4 +928,96 @@ test('unknown or missing action and malformed JSON bodies return 400', async () 
     makePostRequest({ action: 'reset_password', user_id: MISSING_ID }),
   );
   assert.equal(missingTargetRes.status, 404);
+});
+
+test('create_member supports teacher role, defaults to member, and rejects invalid or admin roles', async () => {
+  const supabaseAdmin = createStandardMock();
+  const handler = createAdminMembersHandler({ supabaseAdmin });
+
+  const teacherRes = await handler(
+    makePostRequest({
+      action: 'create_member',
+      email: 'prof.bianchi@scuola.it',
+      full_name: 'Prof. Bianchi',
+      role: 'TEACHER',
+    }),
+  );
+  assert.equal(teacherRes.status, 201);
+  const teacherBody = await readJson(teacherRes);
+  assert.equal(teacherBody.member.role, 'teacher');
+  assert.equal(teacherBody.member.email, 'prof.bianchi@scuola.it');
+
+  for (const badRole of ['admin', 'superadmin', 123]) {
+    const res = await handler(
+      makePostRequest({
+        action: 'create_member',
+        email: 'badrole@scuola.it',
+        full_name: 'Bad Role',
+        role: badRole,
+      }),
+    );
+    assert.equal(res.status, 400);
+  }
+});
+
+test('update_member, reset_password, and set_member_active manage teachers and block member->teacher when assigned to events', async () => {
+  const TEACHER_ID = '55555555-5555-4555-8555-555555555555';
+  const supabaseAdmin = createStandardMock({
+    profiles: {
+      [TEACHER_ID]: makeProfile({
+        id: TEACHER_ID,
+        email: 'docente@scuola.it',
+        full_name: 'Docente Rossi',
+        role: 'teacher',
+      }),
+    },
+    users: {
+      [TEACHER_ID]: { id: TEACHER_ID, email: 'docente@scuola.it' },
+    },
+    eventMembers: [{ event_id: 'evt-1', member_id: MEMBER_ID }],
+  });
+  const handler = createAdminMembersHandler({ supabaseAdmin });
+
+  // member -> teacher while assigned to an event => 409 Conflict
+  const conflictRes = await handler(
+    makePostRequest({
+      action: 'update_member',
+      user_id: MEMBER_ID,
+      full_name: 'Existing Member',
+      email: 'member@example.com',
+      role: 'teacher',
+    }),
+  );
+  assert.equal(conflictRes.status, 409);
+
+  // teacher -> member succeeds
+  const demoteRes = await handler(
+    makePostRequest({
+      action: 'update_member',
+      user_id: TEACHER_ID,
+      full_name: 'Docente Convertito',
+      email: 'docente@scuola.it',
+      role: 'member',
+    }),
+  );
+  assert.equal(demoteRes.status, 200);
+  const demoteBody = await readJson(demoteRes);
+  assert.equal(demoteBody.member.role, 'member');
+
+  // reset_password and deactivate work on teacher role
+  supabaseAdmin.profileMap.get(TEACHER_ID.toLowerCase()).role = 'teacher';
+  const resetRes = await handler(
+    makePostRequest({ action: 'reset_password', user_id: TEACHER_ID }),
+  );
+  assert.equal(resetRes.status, 200);
+
+  const deactRes = await handler(
+    makePostRequest({
+      action: 'set_member_active',
+      user_id: TEACHER_ID,
+      is_active: false,
+    }),
+  );
+  assert.equal(deactRes.status, 200);
+  assert.equal((await readJson(deactRes)).member.is_active, false);
 });

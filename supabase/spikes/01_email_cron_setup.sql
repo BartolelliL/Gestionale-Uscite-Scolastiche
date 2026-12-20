@@ -1,6 +1,6 @@
--- Group Hub — Passo 8: Configurazione scheduler automatico pg_cron + pg_net + Vault
+-- Group Hub — Configurazione scheduler automatico pg_cron + pg_net + Vault
 -- Esegui questo script nel SQL Editor di Supabase SOLO DOPO aver:
---   1) applicato tutte le migrazioni fino a 202612060004_event_emails.sql,
+--   1) applicato tutte le migrazioni fino a 202612200001_roles_teacher_and_participation.sql,
 --   2) salvato i segreti GMAIL_USER, GMAIL_APP_PASSWORD, EMAIL_CRON_SECRET, SITE_URL,
 --   3) deployato la Edge Function send-event-emails --no-verify-jwt,
 --   4) verificato che il test live SMTP porta 465 (`action: "test_smtp"`) funzioni!
@@ -14,8 +14,8 @@ CREATE EXTENSION IF NOT EXISTS pg_net;
 
 DO $$
 DECLARE
-  v_project_url text := 'https://jeghgkfbtdjicugguyux.supabase.co';
-  v_cron_secret text := 'ab2772e06e3761a03e840f45b14e3b15c763a9b3361dcc9e7809a74dc58a1421';
+  v_project_url text := 'https://<PROJECT_REF>.supabase.co';
+  v_cron_secret text := '<EMAIL_CRON_SECRET>';
   v_existing_url_id uuid;
   v_existing_secret_id uuid;
 BEGIN

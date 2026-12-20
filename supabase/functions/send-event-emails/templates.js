@@ -29,8 +29,8 @@ export const EMAIL_PLACEHOLDERS = Object.freeze([
   Object.freeze({
     key: 'member_name',
     token: '{{member_name}}',
-    label: 'Nome membro',
-    description: 'Nome completo (o email) del membro destinatario',
+    label: 'Nome studente',
+    description: 'Nome completo (o email) dello studente destinatario',
   }),
   Object.freeze({
     key: 'event_title',
@@ -66,7 +66,7 @@ export const EMAIL_PLACEHOLDERS = Object.freeze([
     key: 'missing_items',
     token: '{{missing_items}}',
     label: 'Elementi mancanti',
-    description: 'Elenco esatto dei documenti obbligatori o pagamenti ancora mancanti per il membro',
+    description: 'Elenco esatto di adesione, documenti obbligatori o pagamenti ancora mancanti per lo studente',
   }),
   Object.freeze({
     key: 'payment_instructions',
@@ -114,7 +114,7 @@ Documenti richiesti:
 Pagamento:
 {{payment_instructions}}
 
-Accedi al portale per completare quanto richiesto:
+Accedi al portale per indicare la tua partecipazione e completare quanto richiesto:
 {{site_url}}`,
       body_unconfirmed_text: null,
     },
@@ -172,6 +172,131 @@ Pagamento:
 Accedi al portale o contatta l'amministratore:
 {{site_url}}`,
     },
+  };
+}
+
+export function validateEventEmailDrafts(
+  emailConfigs,
+  { deadlineIso = null, now = new Date() } = {},
+) {
+  const configs = emailConfigs && typeof emailConfigs === 'object' ? emailConfigs : {};
+  const errors = {};
+  const normalized = {};
+  const defaults = getDefaultEmailTemplates();
+
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const baseNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  let defaultSchedules = null;
+  if (deadlineIso) {
+    try {
+      defaultSchedules = computeDefaultEmailSchedules(deadlineIso, new Date(baseNowMs));
+    } catch {
+      defaultSchedules = null;
+    }
+  }
+
+  for (const type of EMAIL_TYPES) {
+    const cfg = configs[type] && typeof configs[type] === 'object' ? configs[type] : {};
+    const meta = EMAIL_TYPE_META[type];
+    const fallbackTpl = defaults[type];
+    const enabled = cfg.enabled !== false;
+
+    const rawSubject = typeof cfg.subject === 'string' ? cfg.subject.trim() : '';
+    if (!rawSubject) {
+      errors[`${type}.subject`] = `Inserisci l'oggetto per "${meta.label}".`;
+    } else if (rawSubject.length > 200) {
+      errors[`${type}.subject`] = `L'oggetto di "${meta.label}" non può superare 200 caratteri.`;
+    }
+
+    const rawBody = typeof cfg.body_text === 'string' ? cfg.body_text.trim() : '';
+    if (!rawBody) {
+      errors[`${type}.body_text`] = `Inserisci il testo per "${meta.label}".`;
+    } else if (rawBody.length > 10000) {
+      errors[`${type}.body_text`] = `Il testo di "${meta.label}" non può superare 10000 caratteri.`;
+    }
+
+    let bodyUnconfirmedText = null;
+    if (meta.hasVariants) {
+      const rawUnconf =
+        typeof cfg.body_unconfirmed_text === 'string' ? cfg.body_unconfirmed_text.trim() : '';
+      if (!rawUnconf) {
+        errors[`${type}.body_unconfirmed_text`] =
+          `Inserisci il testo "Non confermato" per "${meta.label}".`;
+      } else if (rawUnconf.length > 10000) {
+        errors[`${type}.body_unconfirmed_text`] =
+          `Il testo "Non confermato" di "${meta.label}" non può superare 10000 caratteri.`;
+      } else {
+        bodyUnconfirmedText = rawUnconf;
+      }
+    }
+
+    const sendImmediately = type === 'creation' ? (enabled && Boolean(cfg.sendImmediately)) : false;
+    let sendAtIso = null;
+
+    if (type === 'creation') {
+      const rawSendAt =
+        typeof cfg.send_at === 'string'
+          ? cfg.send_at.trim()
+          : cfg.send_at instanceof Date
+            ? cfg.send_at.toISOString()
+            : '';
+
+      if (enabled && !sendImmediately) {
+        const parsed = rawSendAt ? new Date(rawSendAt) : null;
+        if (!parsed || Number.isNaN(parsed.getTime())) {
+          errors['creation.send_at'] =
+            "Inserisci data e ora di invio programmato valide per l'email di creazione.";
+        } else {
+          sendAtIso = parsed.toISOString();
+        }
+      } else {
+        const parsed = rawSendAt ? new Date(rawSendAt) : null;
+        sendAtIso =
+          parsed && !Number.isNaN(parsed.getTime())
+            ? parsed.toISOString()
+            : new Date(baseNowMs + 60 * 1000).toISOString();
+      }
+    } else {
+      const hasExplicitField =
+        cfg.send_at !== undefined && cfg.send_at !== null;
+      const rawSendAt =
+        typeof cfg.send_at === 'string'
+          ? cfg.send_at.trim()
+          : cfg.send_at instanceof Date
+            ? cfg.send_at.toISOString()
+            : '';
+
+      if (hasExplicitField) {
+        const parsed = rawSendAt ? new Date(rawSendAt) : null;
+        if (!parsed || Number.isNaN(parsed.getTime())) {
+          errors[`${type}.send_at`] =
+            `Inserisci data e ora di invio valide per "${meta.label}".`;
+        } else {
+          sendAtIso = parsed.toISOString();
+        }
+      } else if (defaultSchedules?.[type]) {
+        sendAtIso = defaultSchedules[type];
+      } else {
+        errors[`${type}.send_at`] =
+          `Inserisci data e ora di invio valide per "${meta.label}".`;
+      }
+    }
+
+    normalized[type] = {
+      email_type: type,
+      enabled,
+      sendImmediately,
+      send_at: sendAtIso,
+      subject: rawSubject || fallbackTpl.subject,
+      body_text: rawBody || fallbackTpl.body_text,
+      body_unconfirmed_text: meta.hasVariants ? bodyUnconfirmedText : null,
+    };
+  }
+
+  return {
+    ok: Object.keys(errors).length === 0,
+    errors,
+    normalized,
   };
 }
 

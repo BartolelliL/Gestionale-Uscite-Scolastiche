@@ -4,6 +4,23 @@ export const SATISFIED_DOCUMENT_STATUSES = Object.freeze([
   'paper_delivered',
 ]);
 
+export const PARTICIPATION_RESPONSES = Object.freeze([
+  'pending',
+  'attending',
+  'not_attending',
+]);
+
+/**
+ * Normalize a student participation response to one of 'pending', 'attending', 'not_attending'.
+ */
+export function normalizeParticipationResponse(raw) {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value === 'attending' || value === 'not_attending') {
+    return value;
+  }
+  return 'pending';
+}
+
 /**
  * Returns true when a document upload row satisfies its requirement
  * ('uploaded' awaiting review, 'approved', or 'paper_delivered').
@@ -18,9 +35,10 @@ export function isDocumentSatisfied(upload) {
 
 /**
  * Canonical participation rule (single source of truth):
- * A member is 'confermato' iff every must-have document is satisfied
- * ('uploaded', 'approved', or 'paper_delivered') AND payment (if enabled) is 'paid'.
- * Optional documents never affect participation.
+ * - If student declined ('not_attending') -> 'non_partecipa' (never confirmed).
+ * - Otherwise a student is 'confermato' iff response is 'attending' AND every must-have
+ *   document is satisfied ('uploaded', 'approved', or 'paper_delivered') AND payment
+ *   (if enabled) is 'paid'. Optional documents never affect participation.
  */
 export function evaluateMemberParticipation({
   event,
@@ -28,7 +46,26 @@ export function evaluateMemberParticipation({
   uploads = [],
   uploadByReqId = null,
   payment = null,
+  participationResponse = 'attending',
 } = {}) {
+  const response = normalizeParticipationResponse(participationResponse);
+  const paymentEnabled = Boolean(event?.payment_enabled);
+  const paymentStatus = paymentEnabled ? payment?.status || 'to_pay' : null;
+
+  if (response === 'not_attending') {
+    return {
+      status: 'non_partecipa',
+      label: 'Non partecipa',
+      confirmed: false,
+      declined: true,
+      response,
+      missingDocuments: [],
+      paymentMissing: false,
+      paymentStatus,
+      missingItems: ['Hai indicato che non parteciperai a questo evento.'],
+    };
+  }
+
   const reqList = Array.isArray(requirements) ? requirements : [];
   let lookup = uploadByReqId instanceof Map ? uploadByReqId : null;
   if (!lookup) {
@@ -44,6 +81,10 @@ export function evaluateMemberParticipation({
 
   const missingDocuments = [];
   const missingItems = [];
+
+  if (response === 'pending') {
+    missingItems.push('Adesione all’evento non ancora confermata (clicca su «Partecipo» sul portale)');
+  }
 
   for (const req of reqList) {
     if (!req?.is_required) continue;
@@ -61,8 +102,6 @@ export function evaluateMemberParticipation({
     }
   }
 
-  const paymentEnabled = Boolean(event?.payment_enabled);
-  const paymentStatus = paymentEnabled ? payment?.status || 'to_pay' : null;
   const paymentMissing = paymentEnabled && paymentStatus !== 'paid';
 
   if (paymentMissing) {
@@ -73,12 +112,14 @@ export function evaluateMemberParticipation({
     );
   }
 
-  const confirmed = missingDocuments.length === 0 && !paymentMissing;
+  const confirmed = response === 'attending' && missingDocuments.length === 0 && !paymentMissing;
 
   return {
     status: confirmed ? 'confermato' : 'non_confermato',
     label: confirmed ? 'Confermato' : 'Non confermato',
     confirmed,
+    declined: false,
+    response,
     missingDocuments,
     paymentMissing,
     paymentStatus,

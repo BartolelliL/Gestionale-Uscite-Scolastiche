@@ -26,6 +26,10 @@ const MIGRATION_OPTIONAL_CHANNELS_PATH = path.join(
   REPO_ROOT,
   'supabase/migrations/202612060002_optional_payment_channels.sql',
 );
+const MIGRATION_ROLES_PARTICIPATION_PATH = path.join(
+  REPO_ROOT,
+  'supabase/migrations/202612200001_roles_teacher_and_participation.sql',
+);
 const API_JS_PATH = path.join(REPO_ROOT, 'docs/js/api.js');
 
 const EXPECTED_TABLES = [
@@ -1183,6 +1187,7 @@ test('static column alignment: all columns queried/inserted/updated in docs/js/a
   const combinedSql = [
     stripSqlComments(fs.readFileSync(MIGRATION_PATH, 'utf8')),
     stripSqlComments(fs.readFileSync(MIGRATION_EVENT_DATE_ALL_PATH, 'utf8')),
+    stripSqlComments(fs.readFileSync(MIGRATION_ROLES_PARTICIPATION_PATH, 'utf8')),
   ].join('\n');
   const tables = parseSqlTables(combinedSql);
   const summaryCols = parseAdminStorageSummaryColumns(combinedSql);

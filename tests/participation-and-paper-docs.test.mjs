@@ -9,6 +9,7 @@ import {
   SATISFIED_DOCUMENT_STATUSES,
   evaluateMemberParticipation,
   isDocumentSatisfied,
+  normalizeParticipationResponse,
 } from '../docs/js/participation.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -360,6 +361,65 @@ test('static SQL audit (202612060003): nullable file columns, paper_delivered co
     /CREATE(?:\s+OR\s+REPLACE)?\s+FUNCTION\s+public\.admin_storage_summary\s*\([\s\S]*?\bSECURITY\s+DEFINER\b[\s\S]*?\bSET\s+search_path\s*=\s*''[\s\S]*?pg_catalog\.count\s*\(\s*du\.file_path\s*\)::bigint/i,
   );
 
+  assert.equal(/\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(sql), false);
+  assert.equal(/\bpg_catalog\s*\.\s*(?:COALESCE|NULLIF|GREATEST|LEAST)\b/i.test(sql), false);
+  assert.equal(rawSql.trimEnd().endsWith("NOTIFY pgrst, 'reload schema';"), true);
+});
+
+test('evaluateMemberParticipation handles pending, attending, and not_attending responses', () => {
+  assert.equal(normalizeParticipationResponse('attending'), 'attending');
+  assert.equal(normalizeParticipationResponse('NOT_ATTENDING'), 'not_attending');
+  assert.equal(normalizeParticipationResponse('unknown'), 'pending');
+
+  const req = { id: 'req-1', name: 'Liberatoria', is_required: true };
+  const declined = evaluateMemberParticipation({
+    event: { payment_enabled: true },
+    requirements: [req],
+    uploads: [],
+    payment: { status: 'to_pay' },
+    participationResponse: 'not_attending',
+  });
+  assert.equal(declined.status, 'non_partecipa');
+  assert.equal(declined.label, 'Non partecipa');
+  assert.equal(declined.confirmed, false);
+  assert.equal(declined.declined, true);
+  assert.deepEqual(declined.missingDocuments, []);
+  assert.equal(declined.paymentMissing, false);
+
+  const pendingEvenIfComplete = evaluateMemberParticipation({
+    event: { payment_enabled: true },
+    requirements: [req],
+    uploads: [{ requirement_id: 'req-1', status: 'approved' }],
+    payment: { status: 'paid' },
+    participationResponse: 'pending',
+  });
+  assert.equal(pendingEvenIfComplete.status, 'non_confermato');
+  assert.equal(pendingEvenIfComplete.confirmed, false);
+  assert.equal(pendingEvenIfComplete.declined, false);
+  assert.match(pendingEvenIfComplete.missingItems[0], /Adesione all’evento non ancora confermata/i);
+});
+
+test('static SQL audit (202612200001): teacher/student roles, participation response columns, triggers, RLS, and NOTIFY', () => {
+  const migrationPath = path.join(
+    REPO_ROOT,
+    'supabase/migrations/202612200001_roles_teacher_and_participation.sql',
+  );
+  const rawSql = fs.readFileSync(migrationPath, 'utf8');
+  const sql = rawSql
+    .replace(/--[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  assert.match(sql, /CHECK\s*\(\s*role\s+IN\s*\(\s*'admin'\s*,\s*'member'\s*,\s*'teacher'\s*\)\s*\)/i);
+  assert.match(sql, /FUNCTION\s+public\.is_teacher\s*\([\s\S]*?SECURITY\s+DEFINER[\s\S]*?SET\s+search_path\s*=\s*''/i);
+  assert.match(sql, /FUNCTION\s+public\.is_student\s*\([\s\S]*?SECURITY\s+DEFINER[\s\S]*?SET\s+search_path\s*=\s*''/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+participation_response\s+text\s+NOT\s+NULL\s+DEFAULT\s+'pending'/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+participation_responded_at\s+timestamptz/i);
+  assert.match(sql, /CHECK\s*\(\s*participation_response\s+IN\s*\(\s*'pending'\s*,\s*'attending'\s*,\s*'not_attending'\s*\)\s*\)/i);
+  assert.match(sql, /FUNCTION\s+public\.validate_event_member_role\s*\([\s\S]*?SET\s+search_path\s*=\s*''/i);
+  assert.match(sql, /FUNCTION\s+public\.guard_event_member_update\s*\([\s\S]*?SET\s+search_path\s*=\s*''/i);
+  assert.match(sql, /CREATE\s+POLICY\s+event_members_update_student/i);
+  assert.match(sql, /IN\s*\(\s*'confermato'\s*,\s*'non_confermato'\s*,\s*'non_partecipa'\s*\)/i);
+  assert.match(sql, /IF\s+NOT\s+public\.is_student\(\)\s+THEN\s+RETURN\s+false;/i);
   assert.equal(/\bFORCE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(sql), false);
   assert.equal(/\bpg_catalog\s*\.\s*(?:COALESCE|NULLIF|GREATEST|LEAST)\b/i.test(sql), false);
   assert.equal(rawSql.trimEnd().endsWith("NOTIFY pgrst, 'reload schema';"), true);

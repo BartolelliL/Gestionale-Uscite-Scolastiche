@@ -330,31 +330,50 @@ export function renderSetupNotice() {
       el('p', {
         className: 'muted small no-margin',
         textContent:
-          'Inserisci in docs/config.js solo la chiave pubblica (Publishable/anon — vedi Passo 4 in MANUAL.md). Non salvare mai chiavi Secret o service_role nel repository.',
+          'Inserisci in docs/config.js solo la chiave pubblica (Publishable/anon — vedi README.md). Non salvare mai chiavi Secret o service_role nel repository.',
       }),
     ),
   );
 }
 
 export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
-  const isAdmin = profile?.role === 'admin';
-  const isEventRoute =
+  const role = profile?.role || 'member';
+  const isAdmin = role === 'admin';
+  const isTeacher = role === 'teacher';
+  const isAdminEventRoute =
     activeRoute === 'admin-events' ||
     activeRoute === 'admin-event-form' ||
     activeRoute === 'admin-event-detail';
+  const isTeacherEventRoute =
+    activeRoute === 'teacher-events' || activeRoute === 'teacher-event-detail';
 
   const navLinks = [];
+  let brandHref = '#/dashboard';
+  let roleBadge = statusBadge('Studente', 'neutral');
+
   if (isAdmin) {
+    brandHref = '#/admin';
+    roleBadge = statusBadge('Admin', 'info');
     navLinks.push(
       el('a', {
         href: '#/admin',
-        className: `nav-link${isEventRoute ? ' active' : ''}`,
+        className: `nav-link${isAdminEventRoute ? ' active' : ''}`,
         textContent: 'Eventi',
       }),
       el('a', {
         href: '#/admin/members',
         className: `nav-link${activeRoute === 'admin-members' ? ' active' : ''}`,
-        textContent: 'Membri',
+        textContent: 'Account',
+      }),
+    );
+  } else if (isTeacher) {
+    brandHref = '#/teacher';
+    roleBadge = statusBadge('Docente', 'info');
+    navLinks.push(
+      el('a', {
+        href: '#/teacher',
+        className: `nav-link${isTeacherEventRoute ? ' active' : ''}`,
+        textContent: 'Eventi',
       }),
     );
   } else {
@@ -379,7 +398,7 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
         'div',
         { className: 'row-wrap' },
         el('a', {
-          href: isAdmin ? '#/admin' : '#/dashboard',
+          href: brandHref,
           className: 'brand',
           textContent: CONFIG.APP_NAME,
         }),
@@ -393,7 +412,7 @@ export function renderLayout({ profile, activeRoute, onSignOut }, contentNode) {
           title: profile?.email || displayName,
           textContent: displayName,
         }),
-        isAdmin ? statusBadge('Admin', 'info') : null,
+        roleBadge,
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-sm',
@@ -440,9 +459,22 @@ export function renderUploadStatusBadge(upload, isRequired = true) {
   return statusBadge(meta.label, meta.variant);
 }
 
+export function renderParticipationResponseBadge(response) {
+  if (response === 'attending') {
+    return statusBadge('Partecipa', 'success');
+  }
+  if (response === 'not_attending') {
+    return statusBadge('Non partecipa', 'danger');
+  }
+  return statusBadge('In attesa di risposta', 'warning');
+}
+
 export function renderParticipationBadge(participation) {
   if (participation?.confirmed) {
     return statusBadge('Confermato', 'success');
+  }
+  if (participation?.declined || participation?.status === 'non_partecipa') {
+    return statusBadge('Non partecipa', 'neutral');
   }
   return statusBadge('Non confermato', 'warning');
 }

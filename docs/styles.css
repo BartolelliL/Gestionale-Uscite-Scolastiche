@@ -1451,6 +1451,117 @@ progress.progress-danger::-moz-progress-bar {
   min-width: 0;
 }
 
+/* Pre-creation email drafts */
+.email-draft-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.email-draft-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
+  cursor: pointer;
+  list-style: none;
+}
+
+.email-draft-summary::-webkit-details-marker {
+  display: none;
+}
+
+.email-draft-summary::before {
+  content: '▸';
+  color: var(--text-muted);
+  font-size: 0.875rem;
+  margin-right: 0.25rem;
+}
+
+.email-draft-details[open] > .email-draft-summary::before {
+  content: '▾';
+}
+
+.email-draft-summary > .section-subtitle {
+  flex: 1 1 auto;
+}
+
+.email-draft-summary-meta {
+  display: inline-flex;
+  align-items: center;
+}
+
+.email-draft-body {
+  padding: 0 1rem 1rem 1rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.875rem;
+}
+
+/* Student participation controls */
+.participation-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  padding: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.participation-btn-selected-yes {
+  background: var(--success);
+  border-color: var(--success);
+  color: #ffffff;
+}
+
+.participation-btn-selected-yes:hover:not(:disabled) {
+  background: #166534;
+}
+
+.participation-btn-selected-no {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.participation-btn-selected-no:hover:not(:disabled) {
+  background: #991b1b;
+}
+
+/* Teacher read-only view */
+.teacher-student-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 0.875rem 1rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.teacher-doc-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.65rem;
+}
+
+.teacher-doc-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  min-width: 0;
+}
+
 @media (min-width: 640px) {
   .user-label {
     max-width: 240px;
@@ -1469,6 +1580,10 @@ progress.progress-danger::-moz-progress-bar {
   }
 
   .detail-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .teacher-doc-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 

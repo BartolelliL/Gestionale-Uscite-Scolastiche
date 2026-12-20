@@ -2,6 +2,7 @@ import { CONFIG } from '../config.js';
 import {
   DEFAULT_FOLLOWUP_OFFSET_HOURS,
   computeRealignedSendAt,
+  validateEventEmailDrafts,
 } from './email-templates.js';
 import { isDocumentSatisfied } from './participation.js';
 import { getSupabase } from './supabase.js';
@@ -9,7 +10,8 @@ import { buildStoragePath, normalizeEmail, validateEventForm, validateUploadFile
 
 const EVENT_COLS =
   'id, title, description, deadline, event_date, event_time, payment_enabled, payment_method, payment_amount_cents, payment_currency, payment_paypal_handle, payment_iban_holder, payment_iban, payment_reference_prefix, is_archived, created_by, created_at, updated_at';
-const EVENT_MEMBER_COLS = 'event_id, member_id, assigned_at';
+const EVENT_MEMBER_COLS =
+  'event_id, member_id, assigned_at, participation_response, participation_responded_at';
 const DOC_REQUIREMENT_COLS = 'id, event_id, name, is_required, sort_order, created_at';
 const DOC_UPLOAD_COLS =
   'id, requirement_id, event_id, member_id, file_path, file_name, mime_type, file_size_bytes, status, review_note, reviewed_by, reviewed_at, uploaded_at, updated_at';
@@ -74,6 +76,18 @@ function mapServerMessage(raw, fallback) {
   }
   if (/member not found/i.test(text)) {
     return 'Membro non trovato.';
+  }
+  if (/only student accounts can be assigned to events/i.test(text)) {
+    return 'Solo gli account Studente possono essere assegnati agli eventi.';
+  }
+  if (/cannot change role to teacher while student is assigned to events/i.test(text)) {
+    return 'Impossibile cambiare ruolo in Docente mentre lo studente risulta assegnato a uno o più eventi.';
+  }
+  if (/participation cannot be changed for archived events/i.test(text)) {
+    return 'La partecipazione non può essere modificata per gli eventi archiviati.';
+  }
+  if (/students may only set participation to attending or not_attending/i.test(text)) {
+    return 'Seleziona Partecipo oppure Non partecipo.';
   }
   if (/forbidden.*admin/i.test(text) || /target account is not a member/i.test(text)) {
     return 'Operazione non consentita su questo account.';
@@ -213,12 +227,87 @@ function groupByEventId(rows) {
   return map;
 }
 
+function summarizeEventsList(events, eventMembers, requirements, uploads, payments) {
+  const membersByEvent = groupByEventId(eventMembers);
+  const reqsByEvent = groupByEventId(requirements);
+  const uploadsByEvent = groupByEventId(uploads);
+  const paymentsByEvent = groupByEventId(payments);
+
+  return (events ?? []).map((ev) => {
+    const evMembers = membersByEvent.get(ev.id) ?? [];
+    const reqs = reqsByEvent.get(ev.id) ?? [];
+    const evUploads = uploadsByEvent.get(ev.id) ?? [];
+    const evPayments = paymentsByEvent.get(ev.id) ?? [];
+
+    const declinedMemberIds = new Set();
+    let attendingCount = 0;
+    let notAttendingCount = 0;
+    let pendingResponseCount = 0;
+    for (const em of evMembers) {
+      const resp = em.participation_response || 'pending';
+      if (resp === 'attending') {
+        attendingCount += 1;
+      } else if (resp === 'not_attending') {
+        notAttendingCount += 1;
+        declinedMemberIds.add(em.member_id);
+      } else {
+        pendingResponseCount += 1;
+      }
+    }
+
+    let requiredCount = 0;
+    for (const req of reqs) {
+      if (req.is_required) requiredCount += 1;
+    }
+
+    let pendingReviewCount = 0;
+    let satisfiedUploadsCount = 0;
+    let paperDeliveredCount = 0;
+    for (const upload of evUploads) {
+      if (upload.status === 'uploaded') pendingReviewCount += 1;
+      if (upload.status === 'paper_delivered') paperDeliveredCount += 1;
+      if (isDocumentSatisfied(upload)) satisfiedUploadsCount += 1;
+    }
+
+    let paidCount = 0;
+    let pendingPaymentCount = 0;
+    let unpaidCount = 0;
+    for (const payment of evPayments) {
+      if (payment.status === 'paid') {
+        paidCount += 1;
+      } else if (!declinedMemberIds.has(payment.member_id)) {
+        unpaidCount += 1;
+        if (payment.status === 'pending') {
+          pendingPaymentCount += 1;
+        }
+      }
+    }
+
+    return {
+      ...ev,
+      assignedCount: evMembers.length,
+      attendingCount,
+      notAttendingCount,
+      pendingResponseCount,
+      reqCount: reqs.length,
+      requiredCount,
+      uploadsCount: evUploads.length,
+      satisfiedUploadsCount,
+      paperDeliveredCount,
+      pendingReviewCount,
+      paidCount,
+      pendingPaymentCount,
+      unpaidCount,
+    };
+  });
+}
+
 export async function listAdminEvents() {
   const supabase = getSupabase();
 
   const [eventsRes, membersRes, reqsRes, uploadsRes, paymentsRes] = await Promise.all([
     supabase.from('events').select(EVENT_COLS).order('deadline', { ascending: true }),
-    supabase.from('event_members').select('event_id, member_id'),
+    supabase.from('event_members').select('event_id, member_id, participation_response'),
     supabase.from('document_requirements').select('id, event_id, is_required'),
     supabase.from('document_uploads').select('id, event_id, status'),
     supabase.from('payments').select('id, event_id, member_id, status'),
@@ -230,59 +319,87 @@ export async function listAdminEvents() {
   if (uploadsRes.error) throw uploadsRes.error;
   if (paymentsRes.error) throw paymentsRes.error;
 
-  const membersByEvent = groupByEventId(membersRes.data);
-  const reqsByEvent = groupByEventId(reqsRes.data);
-  const uploadsByEvent = groupByEventId(uploadsRes.data);
-  const paymentsByEvent = groupByEventId(paymentsRes.data);
+  return summarizeEventsList(
+    eventsRes.data,
+    membersRes.data,
+    reqsRes.data,
+    uploadsRes.data,
+    paymentsRes.data,
+  );
+}
 
-  return (eventsRes.data ?? []).map((ev) => {
-    const eventMembers = membersByEvent.get(ev.id) ?? [];
-    const reqs = reqsByEvent.get(ev.id) ?? [];
-    const uploads = uploadsByEvent.get(ev.id) ?? [];
-    const payments = paymentsByEvent.get(ev.id) ?? [];
+export async function listTeacherEvents() {
+  const supabase = getSupabase();
 
-    let requiredCount = 0;
-    for (const req of reqs) {
-      if (req.is_required) requiredCount += 1;
-    }
+  const [eventsRes, membersRes, reqsRes, uploadsRes, paymentsRes] = await Promise.all([
+    supabase.from('events').select(EVENT_COLS).order('deadline', { ascending: true }),
+    supabase.from('event_members').select('event_id, member_id, participation_response'),
+    supabase.from('document_requirements').select('id, event_id, is_required'),
+    supabase.from('document_uploads').select('id, event_id, status'),
+    supabase.from('payments').select('id, event_id, member_id, status'),
+  ]);
 
-    let pendingReviewCount = 0;
-    let satisfiedUploadsCount = 0;
-    let paperDeliveredCount = 0;
-    for (const upload of uploads) {
-      if (upload.status === 'uploaded') pendingReviewCount += 1;
-      if (upload.status === 'paper_delivered') paperDeliveredCount += 1;
-      if (isDocumentSatisfied(upload)) satisfiedUploadsCount += 1;
-    }
+  if (eventsRes.error) throw eventsRes.error;
+  if (membersRes.error) throw membersRes.error;
+  if (reqsRes.error) throw reqsRes.error;
+  if (uploadsRes.error) throw uploadsRes.error;
+  if (paymentsRes.error) throw paymentsRes.error;
 
-    let paidCount = 0;
-    let pendingPaymentCount = 0;
-    let unpaidCount = 0;
-    for (const payment of payments) {
-      if (payment.status === 'paid') {
-        paidCount += 1;
-      } else {
-        unpaidCount += 1;
-        if (payment.status === 'pending') {
-          pendingPaymentCount += 1;
-        }
-      }
-    }
+  return summarizeEventsList(
+    eventsRes.data,
+    membersRes.data,
+    reqsRes.data,
+    uploadsRes.data,
+    paymentsRes.data,
+  );
+}
 
-    return {
-      ...ev,
-      assignedCount: eventMembers.length,
-      reqCount: reqs.length,
-      requiredCount,
-      uploadsCount: uploads.length,
-      satisfiedUploadsCount,
-      paperDeliveredCount,
-      pendingReviewCount,
-      paidCount,
-      pendingPaymentCount,
-      unpaidCount,
-    };
-  });
+export async function getTeacherEventDetail(eventId) {
+  const cleanId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!cleanId) {
+    throw new Error("ID dell'evento obbligatorio.");
+  }
+
+  const supabase = getSupabase();
+
+  const [eventRes, eventMembersRes, reqsRes, uploadsRes, paymentsRes, studentsRes] =
+    await Promise.all([
+      supabase.from('events').select(EVENT_COLS).eq('id', cleanId).maybeSingle(),
+      supabase.from('event_members').select(EVENT_MEMBER_COLS).eq('event_id', cleanId),
+      supabase
+        .from('document_requirements')
+        .select(DOC_REQUIREMENT_COLS)
+        .eq('event_id', cleanId)
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true }),
+      supabase.from('document_uploads').select(DOC_UPLOAD_COLS).eq('event_id', cleanId),
+      supabase.from('payments').select(PAYMENT_COLS).eq('event_id', cleanId),
+      supabase
+        .from('profiles')
+        .select('id, email, full_name, role, is_active, created_at')
+        .eq('role', 'member')
+        .order('full_name', { ascending: true }),
+    ]);
+
+  if (eventRes.error) throw eventRes.error;
+  if (eventMembersRes.error) throw eventMembersRes.error;
+  if (reqsRes.error) throw reqsRes.error;
+  if (uploadsRes.error) throw uploadsRes.error;
+  if (paymentsRes.error) throw paymentsRes.error;
+  if (studentsRes.error) throw studentsRes.error;
+
+  if (!eventRes.data) {
+    return null;
+  }
+
+  return {
+    event: eventRes.data,
+    eventMembers: eventMembersRes.data ?? [],
+    requirements: reqsRes.data ?? [],
+    uploads: uploadsRes.data ?? [],
+    payments: paymentsRes.data ?? [],
+    students: studentsRes.data ?? [],
+  };
 }
 
 export async function getAdminEventDetail(eventId) {
@@ -395,6 +512,21 @@ export async function saveEvent(payload) {
   }
 
   const norm = validation.normalized;
+  const eventId = typeof payload?.id === 'string' && payload.id.trim() ? payload.id.trim() : null;
+  const hasEmailDrafts = !eventId && payload?.emailConfigs !== undefined && payload?.emailConfigs !== null;
+  const emailValidation = hasEmailDrafts
+    ? validateEventEmailDrafts(payload.emailConfigs, { deadlineIso: norm.deadline })
+    : null;
+
+  if (emailValidation && !emailValidation.ok) {
+    const firstEmailErr =
+      Object.values(emailValidation.errors)[0] ||
+      'Controlla i campi delle email automatiche.';
+    const err = new Error(firstEmailErr);
+    err.validationErrors = emailValidation.errors;
+    throw err;
+  }
+
   const supabase = getSupabase();
 
   let targetMemberIds = norm.memberIds;
@@ -405,7 +537,6 @@ export async function saveEvent(payload) {
       .map((m) => m.id);
   }
 
-  const eventId = typeof payload?.id === 'string' && payload.id.trim() ? payload.id.trim() : null;
   const eventDbRow = buildEventDbRow(norm);
 
   if (!eventId) {
@@ -420,6 +551,7 @@ export async function saveEvent(payload) {
       .single();
     if (insertError) throw insertError;
 
+    let creationEmailRow = null;
     try {
       if (targetMemberIds.length > 0) {
         const { error: membersError } = await supabase.from('event_members').insert(
@@ -442,6 +574,38 @@ export async function saveEvent(payload) {
         );
         if (reqsError) throw reqsError;
       }
+
+      const { data: seededEmails, error: seededEmailsError } = await supabase
+        .from('event_emails')
+        .select(EVENT_EMAIL_COLS)
+        .eq('event_id', savedEvent.id);
+      if (seededEmailsError) throw seededEmailsError;
+
+      const emailByType = new Map((seededEmails ?? []).map((row) => [row.email_type, row]));
+      creationEmailRow = emailByType.get('creation') ?? null;
+
+      if (emailValidation) {
+        for (const emailType of ['creation', 'deadline', 'followup']) {
+          const targetRow = emailByType.get(emailType);
+          if (!targetRow) {
+            throw new Error(
+              "Configurazione delle email automatiche mancante: verifica di aver applicato tutte le migrazioni SQL.",
+            );
+          }
+          const draft = emailValidation.normalized[emailType];
+          const { error: emailUpdErr } = await supabase
+            .from('event_emails')
+            .update({
+              enabled: draft.enabled,
+              send_at: draft.send_at,
+              subject: draft.subject,
+              body_text: draft.body_text,
+              body_unconfirmed_text: draft.body_unconfirmed_text,
+            })
+            .eq('id', targetRow.id);
+          if (emailUpdErr) throw emailUpdErr;
+        }
+      }
     } catch (childErr) {
       try {
         await supabase.from('events').delete().eq('id', savedEvent.id);
@@ -451,19 +615,16 @@ export async function saveEvent(payload) {
       throw childErr;
     }
 
-    const sendCreationEmailNow = payload?.sendCreationEmailNow !== false;
-    const { data: creationEmailRow } = await supabase
-      .from('event_emails')
-      .select(EVENT_EMAIL_COLS)
-      .eq('event_id', savedEvent.id)
-      .eq('email_type', 'creation')
-      .maybeSingle();
+    const sendCreationEmailNow = emailValidation
+      ? emailValidation.normalized.creation.enabled &&
+        emailValidation.normalized.creation.sendImmediately
+      : payload?.sendCreationEmailNow !== false;
 
     let creationEmailResult = null;
     let creationEmailWarning = null;
 
     if (creationEmailRow) {
-      if (!sendCreationEmailNow) {
+      if (!emailValidation && !sendCreationEmailNow) {
         const { error: disableErr } = await supabase
           .from('event_emails')
           .update({ enabled: false })
@@ -472,7 +633,7 @@ export async function saveEvent(payload) {
           creationEmailWarning =
             "Evento creato, ma non è stato possibile disattivare l'email di creazione automatica.";
         }
-      } else {
+      } else if (sendCreationEmailNow) {
         try {
           const sendRes = await callSendEventEmails('send_now', {
             event_email_id: creationEmailRow.id,
@@ -480,7 +641,7 @@ export async function saveEvent(payload) {
           creationEmailResult = sendRes?.result ?? sendRes ?? null;
         } catch (emailErr) {
           creationEmailWarning = `Evento creato, ma l'invio immediato dell'email di creazione non è riuscito: ${
-            emailErr?.message || 'verifica la configurazione SMTP nella guida'
+            emailErr?.message || 'verifica la configurazione SMTP'
           }`;
         }
       }
@@ -819,6 +980,7 @@ export async function listMemberEvents(memberId) {
   const reqsByEvent = groupByEventId(reqsRes.data);
   const uploadsByEvent = groupByEventId(uploadsRes.data);
   const paymentByEvent = new Map((paymentsRes.data ?? []).map((p) => [p.event_id, p]));
+  const linkByEvent = new Map((memberLinks ?? []).map((row) => [row.event_id, row]));
 
   return (eventsRes.data ?? []).map((ev) => {
     const requirements = [...(reqsByEvent.get(ev.id) ?? [])].sort(
@@ -828,15 +990,47 @@ export async function listMemberEvents(memberId) {
     );
     const uploads = uploadsByEvent.get(ev.id) ?? [];
     const uploadByReqId = new Map(uploads.map((upload) => [upload.requirement_id, upload]));
+    const link = linkByEvent.get(ev.id) ?? null;
 
     return {
       ...ev,
+      participationResponse: link?.participation_response || 'pending',
+      participationRespondedAt: link?.participation_responded_at || null,
       requirements,
       uploads,
       uploadByReqId,
       payment: paymentByEvent.get(ev.id) ?? null,
     };
   });
+}
+
+export async function updateMemberParticipation({ eventId, memberId, response } = {}) {
+  const cleanEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  const cleanMemberId = typeof memberId === 'string' ? memberId.trim() : '';
+  const cleanResponse = typeof response === 'string' ? response.trim().toLowerCase() : '';
+
+  if (!cleanEventId || !cleanMemberId) {
+    throw new Error('Evento e studente sono obbligatori.');
+  }
+  if (cleanResponse !== 'attending' && cleanResponse !== 'not_attending') {
+    throw new Error("La scelta di partecipazione deve essere 'attending' o 'not_attending'.");
+  }
+
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('event_members')
+    .update({ participation_response: cleanResponse })
+    .eq('event_id', cleanEventId)
+    .eq('member_id', cleanMemberId)
+    .select(EVENT_MEMBER_COLS)
+    .single();
+
+  if (error) {
+    throw new Error(
+      mapServerMessage(error.message, 'Impossibile salvare la tua partecipazione.'),
+    );
+  }
+  return data;
 }
 
 export async function uploadMemberDocument({

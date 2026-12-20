@@ -39,6 +39,7 @@ import {
   renderDeadlineBadge,
   renderErrorBanner,
   renderParticipationBadge,
+  renderParticipationResponseBadge,
   renderPausedBanner,
   renderUploadStatusBadge,
   showToast,
@@ -54,9 +55,13 @@ import {
   formatIban,
   isBackendUnavailableError,
   isEventDateBeforeDeadline,
+  normalizeIban,
+  normalizePayPalHandle,
+  parseAmountToCents,
   romeDateTimeLocalToUtcIso,
   utcIsoToRomeDateTimeLocal,
 } from '../utils.js';
+import { createPreCreationEmailsEditor } from './event-email-drafts.js';
 
 const PAYMENT_METHOD_LABELS = {
   paypal: 'PayPal',
@@ -273,14 +278,25 @@ export function renderAdminEventsView() {
       });
 
       const pills = [
-        statusBadge(pluralize(ev.assignedCount, 'membro', 'membri'), 'neutral'),
+        statusBadge(pluralize(ev.assignedCount, 'studente', 'studenti'), 'neutral'),
+        statusBadge(`${ev.attendingCount ?? 0} partecipano`, 'success'),
+      ];
+
+      if ((ev.notAttendingCount ?? 0) > 0) {
+        pills.push(statusBadge(`${ev.notAttendingCount} non partecipano`, 'danger'));
+      }
+      if ((ev.pendingResponseCount ?? 0) > 0) {
+        pills.push(statusBadge(`${ev.pendingResponseCount} senza risposta`, 'warning'));
+      }
+
+      pills.push(
         ev.reqCount === 0
           ? statusBadge('Documenti: Nessuno', 'neutral')
           : statusBadge(
               `Documenti: ${ev.satisfiedUploadsCount ?? ev.uploadsCount} consegnati (${ev.requiredCount}/${ev.reqCount} obbligatori)`,
               'info',
             ),
-      ];
+      );
 
       if (ev.paperDeliveredCount > 0) {
         pills.push(statusBadge(`${ev.paperDeliveredCount} cartacei`, 'success'));
@@ -459,6 +475,8 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
       return slot;
     };
 
+    let emailEditor = null;
+
     const clearErrors = () => {
       summaryError.classList.add('hidden');
       summaryError.textContent = '';
@@ -466,6 +484,7 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
         slot.classList.add('hidden');
         slot.textContent = '';
       }
+      emailEditor?.clearErrors();
     };
 
     const showErrors = (message, validationMap = {}) => {
@@ -478,6 +497,7 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
           slot.classList.remove('hidden');
         }
       }
+      emailEditor?.showErrors(validationMap);
     };
 
     // Basic fields
@@ -613,32 +633,7 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
     syncBeforeDeadlineWarning();
     syncDeadlineEmailWarning();
 
-    const sendCreationEmailCheckbox = el('input', {
-      id: 'event-send-creation-email',
-      type: 'checkbox',
-      checked: true,
-    });
-    const creationEmailSection = !isEdit
-      ? el(
-          'div',
-          { className: 'stack section-divider' },
-          el('h2', { className: 'card-title', textContent: 'Email automatiche' }),
-          el(
-            'label',
-            { className: 'check-row', for: 'event-send-creation-email' },
-            sendCreationEmailCheckbox,
-            el('span', {
-              textContent:
-                "Invia subito l'email di creazione ai membri attivi assegnati",
-            }),
-          ),
-          el('p', {
-            className: 'field-hint no-margin',
-            textContent:
-              'Le email di Scadenza (alla scadenza) e Follow-up (+24 ore dopo la scadenza) vengono create automaticamente e puoi personalizzarle o disattivarle nella pagina dell’evento.',
-          }),
-        )
-      : null;
+    // Pre-creation email editor is initialized below after requirement/payment inputs exist.
 
     // Member assignment
     const assignedSet = new Set(eventMembers.map((em) => em.member_id));
@@ -1025,6 +1020,49 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
     paymentMethodSelect.addEventListener('change', syncPaymentVisibility);
     syncPaymentVisibility();
 
+    const getDraftEventSnapshot = () => {
+      const method = paymentMethodSelect.value;
+      const paymentEnabled = method !== 'none';
+      const rawAmount = parseAmountToCents(amountInput.value);
+      const rawCurrency = currencyInput.value.trim().toUpperCase();
+      return {
+        event: {
+          title: titleInput.value.trim() || 'Nuovo evento',
+          description: descriptionInput.value.trim(),
+          event_date: eventDateInput.value.trim() || null,
+          event_time: eventTimeInput.value.trim() || null,
+          deadline: romeDateTimeLocalToUtcIso(deadlineInput.value) || null,
+          payment_enabled: paymentEnabled,
+          payment_method: paymentEnabled ? method : null,
+          payment_amount_cents: paymentEnabled && rawAmount > 0 ? rawAmount : null,
+          payment_currency: /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'EUR',
+          payment_paypal_handle: paymentEnabled
+            ? normalizePayPalHandle(paypalInput.value) || null
+            : null,
+          payment_iban_holder: paymentEnabled ? ibanHolderInput.value.trim() || null : null,
+          payment_iban: paymentEnabled ? normalizeIban(ibanInput.value) || null : null,
+          payment_reference_prefix: paymentEnabled
+            ? referencePrefixInput.value.trim() || null
+            : null,
+        },
+        requirements: reqRows
+          .map((row) => ({
+            name: row.nameInput.value.trim(),
+            is_required: row.requiredSelect.value === 'true',
+          }))
+          .filter((r) => Boolean(r.name)),
+      };
+    };
+
+    emailEditor = !isEdit
+      ? createPreCreationEmailsEditor({
+          getDraftEventSnapshot,
+          getDeadlineUtcIso: () => romeDateTimeLocalToUtcIso(deadlineInput.value) || '',
+          deadlineInput,
+        })
+      : null;
+    const creationEmailSection = emailEditor ? emailEditor.element : null;
+
     const submitBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary',
@@ -1077,7 +1115,7 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
             iban: paymentEnabled ? ibanInput.value : null,
             paymentReferencePrefix: paymentEnabled ? referencePrefixInput.value : null,
             ...(!isEdit
-              ? { sendCreationEmailNow: sendCreationEmailCheckbox.checked }
+              ? { emailConfigs: emailEditor ? emailEditor.getEmailConfigs() : undefined }
               : {
                   previousDeadline: event?.deadline || null,
                   realignScheduledEmails: realignEmailsCheckbox.checked,
@@ -1089,11 +1127,14 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
 
           try {
             const saved = await saveEvent(payload);
+            const sentCreationNow =
+              !isEdit &&
+              payload.emailConfigs?.creation?.enabled &&
+              payload.emailConfigs?.creation?.sendImmediately;
             if (!isEdit && saved?.creationEmailWarning) {
               showToast(saved.creationEmailWarning, 'warning');
             } else if (
-              !isEdit &&
-              sendCreationEmailCheckbox.checked &&
+              sentCreationNow &&
               saved?.creationEmailResult?.sentCount > 0
             ) {
               showToast(
@@ -1192,13 +1233,13 @@ export function renderAdminEventFormView({ eventId = null, profile } = {}) {
       el(
         'div',
         { className: 'stack section-divider' },
-        el('h2', { className: 'card-title', textContent: 'Membri assegnati' }),
+        el('h2', { className: 'card-title', textContent: 'Studenti assegnati' }),
         el(
           'label',
           { className: 'check-row', for: 'event-assign-all' },
           allActiveCheckbox,
           el('span', {
-            textContent: `Tutti i membri attivi (${activeMembers.length})`,
+            textContent: `Tutti gli studenti attivi (${activeMembers.length})`,
           }),
         ),
         memberChecklist,
@@ -1969,13 +2010,17 @@ export function renderAdminEventDetailView({ eventId } = {}) {
         const memberUploads = uploadsByMember.get(em.member_id) ?? [];
         const uploadByReqId = new Map(memberUploads.map((u) => [u.requirement_id, u]));
         const payment = paymentByMember.get(em.member_id) ?? null;
+        const participationResponse = em.participation_response || 'pending';
+        const participationRespondedAt = em.participation_responded_at || null;
         const participation = evaluateMemberParticipation({
           event,
           requirements,
           uploadByReqId,
           payment,
+          participationResponse,
         });
-        const missingRequiredCount = participation.missingDocuments.length;
+        const isDeclined = participationResponse === 'not_attending';
+        const missingRequiredCount = isDeclined ? 0 : participation.missingDocuments.length;
         const pendingReviewCount = memberUploads.filter((u) => u.status === 'uploaded').length;
         const approvedCount = memberUploads.filter((u) => u.status === 'approved').length;
         const paperDeliveredCount = memberUploads.filter(
@@ -1983,13 +2028,18 @@ export function renderAdminEventDetailView({ eventId } = {}) {
         ).length;
         const rejectedCount = memberUploads.filter((u) => u.status === 'rejected').length;
         const satisfiedCount = memberUploads.filter(isDocumentSatisfied).length;
-        const isUnpaid = event.payment_enabled
-          ? payment?.status !== 'paid'
-          : Boolean(payment && payment.status !== 'paid');
+        const isUnpaid = isDeclined
+          ? false
+          : event.payment_enabled
+            ? payment?.status !== 'paid'
+            : Boolean(payment && payment.status !== 'paid');
 
         return {
           memberId: em.member_id,
           assignedAt: em.assigned_at,
+          participationResponse,
+          participationRespondedAt,
+          isDeclined,
           fullName: member?.full_name || member?.email || em.member_id,
           email: member?.email || '',
           isActive: member ? member.is_active !== false : true,
@@ -2008,7 +2058,16 @@ export function renderAdminEventDetailView({ eventId } = {}) {
       })
       .sort((a, b) => a.fullName.localeCompare(b.fullName));
 
-    const notConfirmedCount = assignedRows.filter((row) => !row.participation.confirmed).length;
+    const attendingCount = assignedRows.filter(
+      (row) => row.participationResponse === 'attending',
+    ).length;
+    const notAttendingCount = assignedRows.filter((row) => row.isDeclined).length;
+    const pendingResponseCount = assignedRows.filter(
+      (row) => row.participationResponse === 'pending',
+    ).length;
+    const notConfirmedCount = assignedRows.filter(
+      (row) => !row.isDeclined && !row.participation.confirmed,
+    ).length;
 
     const activeAssignedRows = assignedRows.filter((row) => row.isActive);
 
@@ -2587,9 +2646,11 @@ export function renderAdminEventDetailView({ eventId } = {}) {
                     : statusBadge('Errore', 'danger'),
                   log.participation_status === 'confermato'
                     ? statusBadge('Confermato', 'success')
-                    : log.participation_status === 'non_confermato'
-                      ? statusBadge('Non confermato', 'warning')
-                      : null,
+                    : log.participation_status === 'non_partecipa'
+                      ? statusBadge('Non partecipa', 'neutral')
+                      : log.participation_status === 'non_confermato'
+                        ? statusBadge('Non confermato', 'warning')
+                        : null,
                   log.is_manual_resend ? statusBadge('Reinvio manuale', 'info') : null,
                 ),
                 el('span', { className: 'small muted', textContent: `${timeText} · Tentativo #${log.attempt_number || 1}` }),
@@ -2644,6 +2705,7 @@ export function renderAdminEventDetailView({ eventId } = {}) {
     const membersWithPendingReviewCount = assignedRows.filter(
       (row) => row.pendingReviewCount > 0,
     ).length;
+    const activeAssignedCount = assignedRows.filter((row) => !row.isDeclined).length;
     const paidCount = event.payment_enabled
       ? assignedRows.filter((row) => row.payment?.status === 'paid').length
       : 0;
@@ -2737,6 +2799,7 @@ export function renderAdminEventDetailView({ eventId } = {}) {
           memberId: row.memberId,
           memberName: row.fullName,
           memberEmail: row.email,
+          participationResponse: row.participationResponse,
           method: payment?.method ?? event.payment_method ?? '',
           amount_cents: payment?.amount_cents ?? event.payment_amount_cents ?? null,
           currency: payment?.currency ?? event.payment_currency ?? '',
@@ -2980,11 +3043,11 @@ export function renderAdminEventDetailView({ eventId } = {}) {
       el(
         'div',
         { className: 'stat-card' },
-        el('span', { className: 'stat-label', textContent: 'Membri assegnati' }),
+        el('span', { className: 'stat-label', textContent: 'Studenti assegnati' }),
         el('span', { className: 'stat-value', textContent: String(assignedRows.length) }),
         el('span', {
           className: 'stat-sub',
-          textContent: pluralize(assignedRows.length, 'membro', 'membri'),
+          textContent: `${attendingCount} sì · ${notAttendingCount} no · ${pendingResponseCount} in attesa`,
         }),
       ),
       el(
@@ -3016,7 +3079,7 @@ export function renderAdminEventDetailView({ eventId } = {}) {
         el('span', { className: 'stat-label', textContent: 'Pagamenti confermati' }),
         el('span', {
           className: 'stat-value',
-          textContent: event.payment_enabled ? `${paidCount} / ${assignedRows.length}` : 'N/D',
+          textContent: event.payment_enabled ? `${paidCount} / ${activeAssignedCount}` : 'N/D',
         }),
         el('span', {
           className: 'stat-sub',
@@ -3029,6 +3092,9 @@ export function renderAdminEventDetailView({ eventId } = {}) {
 
     const filterOptions = [
       { id: 'all', label: `Tutti (${assignedRows.length})` },
+      { id: 'attending', label: `Partecipano (${attendingCount})` },
+      { id: 'not_attending', label: `Non partecipano (${notAttendingCount})` },
+      { id: 'pending_response', label: `Senza risposta (${pendingResponseCount})` },
       {
         id: 'not_confirmed',
         label: `Non confermati (${notConfirmedCount})`,
@@ -3445,8 +3511,14 @@ export function renderAdminEventDetailView({ eventId } = {}) {
       clearElement(memberReviewListSlot);
 
       let filteredRows = assignedRows;
-      if (activeFilter === 'not_confirmed') {
-        filteredRows = assignedRows.filter((row) => !row.participation.confirmed);
+      if (activeFilter === 'attending') {
+        filteredRows = assignedRows.filter((row) => row.participationResponse === 'attending');
+      } else if (activeFilter === 'not_attending') {
+        filteredRows = assignedRows.filter((row) => row.isDeclined);
+      } else if (activeFilter === 'pending_response') {
+        filteredRows = assignedRows.filter((row) => row.participationResponse === 'pending');
+      } else if (activeFilter === 'not_confirmed') {
+        filteredRows = assignedRows.filter((row) => !row.isDeclined && !row.participation.confirmed);
       } else if (activeFilter === 'missing_must_have') {
         filteredRows = assignedRows.filter((row) => row.missingRequiredCount > 0);
       } else if (activeFilter === 'pending_review') {
@@ -3489,7 +3561,10 @@ export function renderAdminEventDetailView({ eventId } = {}) {
 
       const cardsList = el('div', { className: 'stack' });
       for (const row of filteredRows) {
-        const statusBadges = [renderParticipationBadge(row.participation)];
+        const statusBadges = [
+          renderParticipationResponseBadge(row.participationResponse),
+          !row.isDeclined ? renderParticipationBadge(row.participation) : null,
+        ];
         if (requirements.length === 0) {
           statusBadges.push(statusBadge('Documenti: Nessuno', 'neutral'));
         } else {
@@ -3550,6 +3625,12 @@ export function renderAdminEventDetailView({ eventId } = {}) {
                   !row.isActive ? statusBadge('Archiviato', 'neutral') : null,
                 ),
                 row.email ? el('span', { className: 'member-email', textContent: row.email }) : null,
+                row.participationRespondedAt
+                  ? el('span', {
+                      className: 'muted small',
+                      textContent: `Risposta adesione: ${formatDateTime(row.participationRespondedAt)}`,
+                    })
+                  : null,
               ),
               el('div', { className: 'row-wrap' }, statusBadges),
             ),
@@ -3570,8 +3651,8 @@ export function renderAdminEventDetailView({ eventId } = {}) {
       el(
         'div',
         { className: 'row-between' },
-        el('h2', { className: 'card-title', textContent: 'Membri assegnati e revisione documenti' }),
-        statusBadge(pluralize(assignedRows.length, 'assegnato', 'assegnati'), 'neutral'),
+        el('h2', { className: 'card-title', textContent: 'Studenti assegnati e revisione documenti' }),
+        statusBadge(pluralize(assignedRows.length, 'studente', 'studenti'), 'neutral'),
       ),
       statsStrip,
       filterBarSlot,

@@ -3,16 +3,20 @@ import {
   createDocumentSignedUrl,
   listMemberEvents,
   markPaymentPendingByMember,
+  updateMemberParticipation,
   uploadMemberDocument,
 } from '../api.js';
 import { buildPaymentInstructions } from '../payments.js';
 import { evaluateMemberParticipation } from '../participation.js';
 import {
+  closeModal,
   createCopyButton,
   openExternalUrlWithFallback,
+  openModal,
   renderDeadlineBadge,
   renderErrorBanner,
   renderParticipationBadge,
+  renderParticipationResponseBadge,
   renderPausedBanner,
   renderUploadStatusBadge,
   showToast,
@@ -63,6 +67,7 @@ export function renderMemberDashboardView({ profile } = {}) {
 
   const uploadingKeys = new Set();
   const markingPaymentIds = new Set();
+  const savingParticipationIds = new Set();
   const errorByReqKey = new Map();
 
   const statusSlot = el('div', { className: 'stack-sm' });
@@ -106,6 +111,7 @@ export function renderMemberDashboardView({ profile } = {}) {
     const inlineError = errorByReqKey.get(reqKey) || '';
     const isApproved = upload?.status === 'approved';
     const isPaperDelivered = upload?.status === 'paper_delivered';
+    const isDeclined = ev.participationResponse === 'not_attending';
 
     const itemChildren = [
       el(
@@ -223,6 +229,13 @@ export function renderMemberDashboardView({ profile } = {}) {
         el('span', {
           className: 'lock-notice small',
           textContent: 'Consegnato in forma cartacea (confermato)',
+        }),
+      );
+    } else if (isDeclined) {
+      actionsRow.appendChild(
+        el('span', {
+          className: 'muted small',
+          textContent: 'Partecipazione rifiutata — caricamento disabilitato',
         }),
       );
     } else {
@@ -402,7 +415,9 @@ export function renderMemberDashboardView({ profile } = {}) {
       );
     }
 
-    if (payStatus !== 'paid' && instructions) {
+    const isDeclined = ev.participationResponse === 'not_attending';
+
+    if (payStatus !== 'paid' && instructions && !isDeclined) {
       const paymentId = ev.payment?.id || null;
       const isMarking = Boolean(paymentId && markingPaymentIds.has(paymentId));
 
@@ -685,13 +700,179 @@ export function renderMemberDashboardView({ profile } = {}) {
     return el('div', { className: 'payment-box stack-sm section-divider' }, children);
   };
 
+  const saveParticipationChoice = async (ev, nextResponse) => {
+    if (!profile?.id || savingParticipationIds.has(ev.id)) return;
+    if (ev.participationResponse === nextResponse) return;
+
+    savingParticipationIds.add(ev.id);
+    renderList();
+
+    try {
+      const updated = await updateMemberParticipation({
+        eventId: ev.id,
+        memberId: profile.id,
+        response: nextResponse,
+      });
+      ev.participationResponse = updated?.participation_response || nextResponse;
+      ev.participationRespondedAt =
+        updated?.participation_responded_at || new Date().toISOString();
+      showToast(
+        nextResponse === 'attending'
+          ? 'Partecipazione confermata: Partecipo.'
+          : 'Hai indicato che non parteciperai a questo evento.',
+        'success',
+      );
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        setStatus(renderPausedBanner(loadEvents));
+      } else {
+        showToast(err?.message || 'Impossibile aggiornare la tua partecipazione.', 'danger');
+      }
+    } finally {
+      savingParticipationIds.delete(ev.id);
+      renderList();
+    }
+  };
+
+  const confirmDeclineParticipation = (ev) => {
+    const hasActivity =
+      (ev.uploads ?? []).length > 0 ||
+      ev.payment?.status === 'pending' ||
+      ev.payment?.status === 'paid';
+
+    if (!hasActivity) {
+      void saveParticipationChoice(ev, 'not_attending');
+      return;
+    }
+
+    const confirmBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-danger',
+      textContent: 'Conferma Non partecipo',
+      onClick: async () => {
+        closeModal();
+        await saveParticipationChoice(ev, 'not_attending');
+      },
+    });
+
+    openModal({
+      title: 'Conferma rinuncia alla partecipazione',
+      body: el(
+        'div',
+        { className: 'stack-sm' },
+        el('p', {
+          textContent: `Vuoi indicare che non parteciperai all'evento "${ev.title}"?`,
+        }),
+        el('p', {
+          className: 'muted small no-margin',
+          textContent:
+            'I documenti eventualmente già caricati e i pagamenti già registrati resteranno conservati nello storico, ma non riceverai email di scadenza o follow-up.',
+        }),
+      ),
+      actions: [
+        { label: 'Annulla', variant: 'secondary', onClick: closeModal },
+        confirmBtn,
+      ],
+    });
+  };
+
+  const renderParticipationChoiceSection = (ev) => {
+    const currentResponse = ev.participationResponse || 'pending';
+    const isSaving = savingParticipationIds.has(ev.id);
+    const isArchived = Boolean(ev.is_archived);
+
+    const children = [
+      el(
+        'div',
+        { className: 'row-between' },
+        el(
+          'div',
+          { className: 'row-wrap' },
+          el('span', { className: 'kv-label', textContent: 'La tua partecipazione' }),
+          renderParticipationResponseBadge(currentResponse),
+        ),
+        ev.participationRespondedAt
+          ? el('span', {
+              className: 'muted small',
+              textContent: `Aggiornato il ${formatDateTime(ev.participationRespondedAt)}`,
+            })
+          : null,
+      ),
+    ];
+
+    if (isArchived) {
+      children.push(
+        el('p', {
+          className: 'muted small no-margin',
+          textContent: 'Evento archiviato: la scelta di partecipazione non è più modificabile.',
+        }),
+      );
+    } else {
+      children.push(
+        el(
+          'div',
+          { className: 'row-wrap' },
+          el('button', {
+            type: 'button',
+            className: `btn btn-sm ${currentResponse === 'attending' ? 'participation-btn-selected-yes' : 'btn-secondary'}`,
+            disabled: isSaving,
+            ariaPressed: currentResponse === 'attending' ? 'true' : 'false',
+            textContent:
+              isSaving && currentResponse !== 'attending' ? 'Salvataggio...' : 'Partecipo',
+            onClick: () => void saveParticipationChoice(ev, 'attending'),
+          }),
+          el('button', {
+            type: 'button',
+            className: `btn btn-sm ${currentResponse === 'not_attending' ? 'participation-btn-selected-no' : 'btn-secondary'}`,
+            disabled: isSaving,
+            ariaPressed: currentResponse === 'not_attending' ? 'true' : 'false',
+            textContent:
+              isSaving && currentResponse !== 'not_attending'
+                ? 'Salvataggio...'
+                : 'Non partecipo',
+            onClick: () => confirmDeclineParticipation(ev),
+          }),
+        ),
+      );
+    }
+
+    if (currentResponse === 'pending') {
+      children.push(
+        el(
+          'div',
+          { className: 'callout callout-warning small', role: 'status' },
+          el('span', {
+            textContent:
+              'Indica se parteciperai a questo evento cliccando su «Partecipo» o «Non partecipo».',
+          }),
+        ),
+      );
+    } else if (currentResponse === 'not_attending') {
+      children.push(
+        el(
+          'div',
+          { className: 'callout callout-neutral small', role: 'status' },
+          el('span', {
+            textContent: isArchived
+              ? 'Hai indicato che non avresti partecipato a questo evento.'
+              : 'Hai indicato che non parteciperai a questo evento. Non è richiesto caricare documenti o effettuare pagamenti; puoi cambiare scelta cliccando su «Partecipo».',
+          }),
+        ),
+      );
+    }
+
+    return el('div', { className: 'participation-box stack-sm' }, children);
+  };
+
   const renderEventCard = (ev) => {
     const participation = evaluateMemberParticipation({
       event: ev,
       requirements: ev.requirements,
       uploadByReqId: ev.uploadByReqId,
       payment: ev.payment,
+      participationResponse: ev.participationResponse,
     });
+    const isDeclined = ev.participationResponse === 'not_attending';
 
     const docsSectionChildren = [
       el(
@@ -737,7 +918,7 @@ export function renderMemberDashboardView({ profile } = {}) {
             { className: 'row-wrap' },
             ev.is_archived ? statusBadge('Archiviato', 'neutral') : null,
             renderDeadlineBadge(ev.deadline),
-            renderMemberPaymentBadge(ev),
+            !isDeclined ? renderMemberPaymentBadge(ev) : null,
             renderParticipationBadge(participation),
           ),
         ),
@@ -755,6 +936,7 @@ export function renderMemberDashboardView({ profile } = {}) {
           ? el('p', { className: 'pre-wrap small muted', textContent: ev.description })
           : null,
       ),
+      renderParticipationChoiceSection(ev),
       el('div', { className: 'stack-sm section-divider' }, docsSectionChildren),
       renderPaymentSection(ev),
     );
@@ -849,7 +1031,8 @@ export function renderMemberDashboardView({ profile } = {}) {
         el('h1', { className: 'page-title', textContent: 'I miei eventi' }),
         el('p', {
           className: 'muted small',
-          textContent: 'Carica i documenti richiesti e controlla lo stato dei pagamenti per i tuoi eventi.',
+          textContent:
+            'Indica la tua partecipazione, carica i documenti richiesti e controlla lo stato dei pagamenti.',
         }),
       ),
       controlsSlot,

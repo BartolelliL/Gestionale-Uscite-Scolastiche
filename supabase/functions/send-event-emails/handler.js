@@ -149,7 +149,10 @@ async function countSentLast24h(supabaseAdmin, nowMs) {
 async function loadEventDeliveryContext(supabaseAdmin, eventId) {
   const [eventRes, eventMembersRes, reqsRes, uploadsRes, paymentsRes] = await Promise.all([
     fetchEventById(supabaseAdmin, eventId),
-    supabaseAdmin.from('event_members').select('event_id, member_id').eq('event_id', eventId),
+    supabaseAdmin
+      .from('event_members')
+      .select('event_id, member_id, participation_response')
+      .eq('event_id', eventId),
     supabaseAdmin
       .from('document_requirements')
       .select('id, event_id, name, is_required, sort_order, created_at')
@@ -174,9 +177,16 @@ async function loadEventDeliveryContext(supabaseAdmin, eventId) {
   if (uploadsRes.error) throw new Error(uploadsRes.error.message || 'Errore lettura caricamenti.');
   if (paymentsRes.error) throw new Error(paymentsRes.error.message || 'Errore lettura pagamenti.');
 
+  const eventMemberRows = eventMembersRes.data ?? [];
   const memberIds = [
-    ...new Set((eventMembersRes.data ?? []).map((row) => row.member_id).filter(Boolean)),
+    ...new Set(eventMemberRows.map((row) => row.member_id).filter(Boolean)),
   ];
+  const participationResponseByMember = new Map();
+  for (const row of eventMemberRows) {
+    if (row?.member_id) {
+      participationResponseByMember.set(row.member_id, row.participation_response || 'pending');
+    }
+  }
 
   let profiles = [];
   if (memberIds.length > 0) {
@@ -215,6 +225,7 @@ async function loadEventDeliveryContext(supabaseAdmin, eventId) {
   return {
     event: eventRes.data,
     assignedMemberIds: new Set(memberIds),
+    participationResponseByMember,
     activeRecipients: profiles,
     requirements: reqsRes.data ?? [],
     uploadsByMember,
@@ -400,8 +411,22 @@ export function createSendEventEmailsHandler({
         (logsRes.data ?? []).map((row) => row.member_id).filter(Boolean),
       );
 
-      const pendingRecipients = ctx.activeRecipients.filter((m) => !alreadySentIds.has(m.id));
-      const skippedAlreadySentCount = ctx.activeRecipients.length - pendingRecipients.length;
+      const skippedAlreadySentCount = ctx.activeRecipients.filter((m) =>
+        alreadySentIds.has(m.id),
+      ).length;
+      let skippedDeclinedCount = 0;
+
+      const pendingRecipients = ctx.activeRecipients.filter((m) => {
+        if (alreadySentIds.has(m.id)) return false;
+        if (
+          claimed.email_type !== 'creation' &&
+          ctx.participationResponseByMember.get(m.id) === 'not_attending'
+        ) {
+          skippedDeclinedCount += 1;
+          return false;
+        }
+        return true;
+      });
 
       if (pendingRecipients.length === 0) {
         await supabaseAdmin
@@ -421,6 +446,7 @@ export function createSendEventEmailsHandler({
           emailType: claimed.email_type,
           sentCount: 0,
           skippedAlreadySentCount,
+          skippedDeclinedCount,
           failedCount: 0,
         };
       }
@@ -470,6 +496,7 @@ export function createSendEventEmailsHandler({
           requirements: ctx.requirements,
           uploads,
           payment,
+          participationResponse: ctx.participationResponseByMember.get(member.id) ?? 'pending',
         });
 
         const templateContext = buildEmailTemplateContext({
@@ -551,6 +578,7 @@ export function createSendEventEmailsHandler({
           emailType: claimed.email_type,
           sentCount,
           skippedAlreadySentCount,
+          skippedDeclinedCount,
           failedCount: 0,
         };
       }
@@ -962,6 +990,7 @@ export function createSendEventEmailsHandler({
             requirements: ctx.requirements,
             uploads,
             payment,
+            participationResponse: ctx.participationResponseByMember.get(memberId) ?? 'pending',
           });
 
           const templateContext = buildEmailTemplateContext({

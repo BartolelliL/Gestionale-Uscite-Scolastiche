@@ -24,11 +24,30 @@ function extractCredentialPayload(result, fallbackEmail = '') {
   return { email, password };
 }
 
+const ROLE_META = {
+  admin: { label: 'Admin', variant: 'info' },
+  teacher: { label: 'Docente', variant: 'warning' },
+  member: { label: 'Studente', variant: 'neutral' },
+};
+
+function getRoleHint(role) {
+  if (role === 'teacher') {
+    return 'Accesso in sola lettura agli eventi: può vedere l’elenco completo degli studenti con stato di partecipazione, consegna documenti e pagamenti.';
+  }
+  return 'Può vedere gli eventi assegnati, confermare o rifiutare la partecipazione, caricare documenti e segnalare pagamenti.';
+}
+
+function getRoleBadge(role) {
+  const meta = ROLE_META[role] || ROLE_META.member;
+  return statusBadge(meta.label, meta.variant);
+}
+
 export function renderAdminMembersView({ profile } = {}) {
   const root = el('div', { className: 'stack-lg' });
 
   let members = [];
   let activeTab = 'active';
+  let roleFilter = 'all';
   let loading = true;
   let hasLoaded = false;
   let loadFailed = false;
@@ -36,6 +55,7 @@ export function renderAdminMembersView({ profile } = {}) {
   const statusSlot = el('div', { className: 'stack-sm' });
   const listSlot = el('div', { className: 'stack' });
   const tabsSlot = el('div');
+  const roleFilterSlot = el('div');
 
   const setStatus = (node) => {
     clearElement(statusSlot);
@@ -65,6 +85,27 @@ export function renderAdminMembersView({ profile } = {}) {
       value: member.email || '',
       required: true,
     });
+    const roleSelect = el(
+      'select',
+      { id: 'edit-member-role', className: 'select' },
+      el('option', {
+        value: 'member',
+        textContent: 'Studente',
+        selected: (member.role || 'member') === 'member',
+      }),
+      el('option', {
+        value: 'teacher',
+        textContent: 'Docente (sola lettura eventi)',
+        selected: member.role === 'teacher',
+      }),
+    );
+    const roleHint = el('span', {
+      className: 'field-hint',
+      textContent: getRoleHint(roleSelect.value),
+    });
+    roleSelect.addEventListener('change', () => {
+      roleHint.textContent = getRoleHint(roleSelect.value);
+    });
     const errorBanner = el('div', { className: 'banner banner-danger hidden', role: 'alert' });
     const saveBtn = el('button', {
       type: 'submit',
@@ -88,6 +129,7 @@ export function renderAdminMembersView({ profile } = {}) {
 
           const fullName = nameInput.value.trim();
           const email = normalizeEmail(emailInput.value);
+          const role = roleSelect.value === 'teacher' ? 'teacher' : 'member';
 
           if (!fullName) {
             showErr('Il nome completo è obbligatorio.');
@@ -108,16 +150,17 @@ export function renderAdminMembersView({ profile } = {}) {
               user_id: member.id,
               full_name: fullName,
               email,
+              role,
             });
             closeModal();
-            showToast('Dati del membro aggiornati.', 'success');
+            showToast('Account aggiornato.', 'success');
             await loadMembers();
           } catch (err) {
             if (isBackendUnavailableError(err)) {
               closeModal();
               setStatus(renderPausedBanner(loadMembers));
             } else {
-              showErr(err?.message || 'Impossibile aggiornare il membro.');
+              showErr(err?.message || "Impossibile aggiornare l'account.");
             }
           } finally {
             if (saveBtn.isConnected) {
@@ -142,6 +185,13 @@ export function renderAdminMembersView({ profile } = {}) {
       ),
       el(
         'div',
+        { className: 'field' },
+        el('label', { className: 'field-label', for: 'edit-member-role', textContent: 'Ruolo account' }),
+        roleSelect,
+        roleHint,
+      ),
+      el(
+        'div',
         { className: 'modal-actions' },
         el('button', {
           type: 'button',
@@ -154,7 +204,7 @@ export function renderAdminMembersView({ profile } = {}) {
     );
 
     openModal({
-      title: 'Modifica membro',
+      title: 'Modifica account',
       body: form,
     });
   };
@@ -279,13 +329,20 @@ export function renderAdminMembersView({ profile } = {}) {
   const renderDirectory = () => {
     const activeMembers = members.filter((m) => m.is_active !== false);
     const archivedMembers = members.filter((m) => m.is_active === false);
-    const visible = activeTab === 'active' ? activeMembers : archivedMembers;
+    const tabList = activeTab === 'active' ? activeMembers : archivedMembers;
+    const studentsCount = tabList.filter((m) => (m.role || 'member') === 'member').length;
+    const teachersCount = tabList.filter((m) => m.role === 'teacher').length;
+    const visible = tabList.filter((m) => {
+      if (roleFilter === 'member') return (m.role || 'member') === 'member';
+      if (roleFilter === 'teacher') return m.role === 'teacher';
+      return true;
+    });
 
     clearElement(tabsSlot);
     tabsSlot.appendChild(
       el(
         'div',
-        { className: 'tabs', role: 'tablist', ariaLabel: 'Filtro stato membri' },
+        { className: 'tabs', role: 'tablist', ariaLabel: 'Filtro stato account' },
         el('button', {
           type: 'button',
           role: 'tab',
@@ -311,11 +368,35 @@ export function renderAdminMembersView({ profile } = {}) {
       ),
     );
 
+    clearElement(roleFilterSlot);
+    roleFilterSlot.appendChild(
+      el(
+        'div',
+        { className: 'filter-bar', role: 'group', ariaLabel: 'Filtra per ruolo' },
+        [
+          { id: 'all', label: `Tutti (${tabList.length})` },
+          { id: 'member', label: `Studenti (${studentsCount})` },
+          { id: 'teacher', label: `Docenti (${teachersCount})` },
+        ].map((opt) =>
+          el('button', {
+            type: 'button',
+            className: `filter-pill${roleFilter === opt.id ? ' active' : ''}`,
+            ariaPressed: roleFilter === opt.id ? 'true' : 'false',
+            textContent: opt.label,
+            onClick: () => {
+              roleFilter = opt.id;
+              renderDirectory();
+            },
+          }),
+        ),
+      ),
+    );
+
     clearElement(listSlot);
 
     if (loading) {
       listSlot.appendChild(
-        el('div', { className: 'empty-state', textContent: 'Caricamento membri...' }),
+        el('div', { className: 'empty-state', textContent: 'Caricamento account...' }),
       );
       return;
     }
@@ -330,8 +411,8 @@ export function renderAdminMembersView({ profile } = {}) {
           className: 'empty-state',
           textContent:
             activeTab === 'active'
-              ? 'Nessun membro attivo trovato.'
-              : 'Nessun membro archiviato.',
+              ? 'Nessun account attivo trovato per questo filtro.'
+              : 'Nessun account archiviato per questo filtro.',
         }),
       );
       return;
@@ -345,7 +426,7 @@ export function renderAdminMembersView({ profile } = {}) {
       const isActive = member.is_active !== false;
 
       const badges = [
-        isAdminRole ? statusBadge('Admin', 'info') : statusBadge('Membro', 'neutral'),
+        getRoleBadge(member.role || 'member'),
         isActive ? statusBadge('Attivo', 'success') : statusBadge('Archiviato', 'neutral'),
         isSelf ? statusBadge('Tu', 'warning') : null,
       ];
@@ -456,11 +537,25 @@ export function renderAdminMembersView({ profile } = {}) {
     placeholder: 'mario@esempio.it',
     required: true,
   });
+  const createRoleSelect = el(
+    'select',
+    { id: 'create-member-role', name: 'role', className: 'select' },
+    el('option', { value: 'member', textContent: 'Studente', selected: true }),
+    el('option', { value: 'teacher', textContent: 'Docente (sola lettura eventi)' }),
+  );
+  const createRoleHint = el('span', {
+    className: 'field-hint',
+    textContent: getRoleHint('member'),
+  });
   const createErrorSlot = el('div', { className: 'banner banner-danger hidden', role: 'alert' });
   const createSubmitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary',
-    textContent: 'Crea membro',
+    textContent: 'Crea account',
+  });
+
+  createRoleSelect.addEventListener('change', () => {
+    createRoleHint.textContent = getRoleHint(createRoleSelect.value);
   });
 
   const showCreateError = (msg) => {
@@ -479,6 +574,8 @@ export function renderAdminMembersView({ profile } = {}) {
 
         const fullName = createNameInput.value.trim();
         const email = normalizeEmail(createEmailInput.value);
+        const role = createRoleSelect.value === 'teacher' ? 'teacher' : 'member';
+        const roleLabel = role === 'teacher' ? 'Docente' : 'Studente';
 
         if (!fullName) {
           showCreateError('Il nome completo è obbligatorio.');
@@ -498,26 +595,28 @@ export function renderAdminMembersView({ profile } = {}) {
           const result = await callAdminMembers('create_member', {
             full_name: fullName,
             email,
+            role,
           });
           createForm.reset();
+          createRoleHint.textContent = getRoleHint('member');
           const creds = extractCredentialPayload(result, email);
           showCredentialModal({
-            title: 'Membro creato',
+            title: `${roleLabel} creato`,
             email: creds.email,
             password: creds.password,
-            subtitle: `Condividi queste credenziali con ${fullName}. I membri non possono modificare o reimpostare la propria password.`,
+            subtitle: `Condividi queste credenziali (${roleLabel}) con ${fullName}. Gli utenti non possono modificare o reimpostare la propria password.`,
           });
           await loadMembers();
         } catch (err) {
           if (isBackendUnavailableError(err)) {
             setStatus(renderPausedBanner(loadMembers));
           } else {
-            showCreateError(err?.message || 'Impossibile creare il membro.');
+            showCreateError(err?.message || "Impossibile creare l'account.");
           }
         } finally {
           if (createSubmitBtn.isConnected) {
             createSubmitBtn.disabled = false;
-            createSubmitBtn.textContent = 'Crea membro';
+            createSubmitBtn.textContent = 'Crea account';
           }
         }
       },
@@ -547,9 +646,20 @@ export function renderAdminMembersView({ profile } = {}) {
         createEmailInput,
       ),
     ),
+    el(
+      'div',
+      { className: 'field' },
+      el('label', {
+        className: 'field-label',
+        for: 'create-member-role',
+        textContent: 'Tipo di account',
+      }),
+      createRoleSelect,
+      createRoleHint,
+    ),
     el('div', { className: 'row-between' }, el('span', {
       className: 'muted small',
-      textContent: 'Verrà generata una password sicura una tantum da consegnare al membro.',
+      textContent: 'Verrà generata una password sicura una tantum da consegnare al titolare dell’account.',
     }), createSubmitBtn),
   );
 
@@ -559,10 +669,10 @@ export function renderAdminMembersView({ profile } = {}) {
     el(
       'div',
       { className: 'stack-sm' },
-      el('h2', { className: 'card-title', textContent: 'Crea membro' }),
+      el('h2', { className: 'card-title', textContent: 'Crea account' }),
       el('p', {
         className: 'card-subtitle',
-        textContent: 'Crea un nuovo account membro con password generata una sola volta.',
+        textContent: 'Scegli se creare un account Studente oppure Docente (sola lettura degli eventi).',
       }),
     ),
     createForm,
@@ -574,9 +684,10 @@ export function renderAdminMembersView({ profile } = {}) {
     el(
       'div',
       { className: 'row-between' },
-      el('h2', { className: 'card-title', textContent: 'Elenco membri' }),
+      el('h2', { className: 'card-title', textContent: 'Elenco account' }),
       tabsSlot,
     ),
+    roleFilterSlot,
     listSlot,
   );
 
@@ -587,11 +698,11 @@ export function renderAdminMembersView({ profile } = {}) {
       el(
         'div',
         null,
-        el('h1', { className: 'page-title', textContent: 'Membri' }),
+        el('h1', { className: 'page-title', textContent: 'Account' }),
         el('p', {
           className: 'muted small',
           textContent:
-            'Gestisci gli account del gruppo, reimposta le password e archivia i membri inattivi.',
+            'Gestisci gli account Studente e Docente, reimposta le password e archivia gli account inattivi.',
         }),
       ),
     ),

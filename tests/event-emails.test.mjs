@@ -11,6 +11,7 @@ import {
   computeRealignedSendAt,
   formatPaymentInstructionsText,
   renderEmailTemplate,
+  validateEventEmailDrafts,
 } from '../docs/js/email-templates.js';
 import {
   createSendEventEmailsHandler,
@@ -507,9 +508,9 @@ test('process_due enforces active members, participation rule at send time, at-m
       },
     ],
     event_members: [
-      { event_id: eventId, member_id: memberConfirmedId },
-      { event_id: eventId, member_id: memberUnconfirmedId },
-      { event_id: eventId, member_id: memberInactiveId },
+      { event_id: eventId, member_id: memberConfirmedId, participation_response: 'attending' },
+      { event_id: eventId, member_id: memberUnconfirmedId, participation_response: 'attending' },
+      { event_id: eventId, member_id: memberInactiveId, participation_response: 'attending' },
     ],
     document_requirements: [
       { id: reqMandatoryId, event_id: eventId, name: 'Liberatoria', is_required: true, sort_order: 0 },
@@ -862,6 +863,164 @@ test('Static contract: callSendEventEmails actions, SQL migration security, conf
   );
   assert.match(cronSql, /<PROJECT_REF>/);
   assert.match(cronSql, /<EMAIL_CRON_SECRET>/);
+  assert.doesNotMatch(cronSql, /jeghgkfbtdjicugguyux/i);
+  assert.doesNotMatch(cronSql, /[0-9a-f]{40,}/i);
   assert.match(cronSql, /cron\.job_run_details/);
   assert.match(cronSql, /process_due/);
+});
+
+test('validateEventEmailDrafts validates pre-creation email drafts and deadline/followup skip not_attending', async () => {
+  const valid = validateEventEmailDrafts(
+    {
+      creation: {
+        enabled: true,
+        sendImmediately: true,
+        subject: 'Nuovo evento test',
+        body_text: 'Ciao {{member_name}}',
+      },
+      deadline: {
+        enabled: true,
+        send_at: '2026-10-10T10:00:00.000Z',
+        subject: 'Scadenza test',
+        body_text: 'Confermato {{member_name}}',
+        body_unconfirmed_text: 'Non confermato {{member_name}}',
+      },
+      followup: {
+        enabled: false,
+        subject: 'Follow-up test',
+        body_text: 'Follow-up ok',
+        body_unconfirmed_text: 'Follow-up mancanti',
+      },
+    },
+    { deadlineIso: '2026-10-10T10:00:00.000Z', now: new Date('2026-10-01T08:00:00.000Z') },
+  );
+  assert.equal(valid.ok, true);
+  assert.equal(valid.normalized.creation.sendImmediately, true);
+  assert.equal(valid.normalized.followup.enabled, false);
+  assert.equal(valid.normalized.followup.send_at, '2026-10-11T10:00:00.000Z');
+
+  const invalid = validateEventEmailDrafts(
+    {
+      creation: {
+        enabled: true,
+        sendImmediately: false,
+        send_at: '',
+        subject: '',
+        body_text: 'x'.repeat(10001),
+      },
+      deadline: {
+        enabled: true,
+        send_at: 'not-a-date',
+        subject: 'Ok',
+        body_text: 'Ok',
+        body_unconfirmed_text: '   ',
+      },
+      followup: {
+        enabled: true,
+        send_at: '',
+        subject: 'Ok',
+        body_text: 'Ok',
+        body_unconfirmed_text: 'Ok',
+      },
+    },
+    { deadlineIso: '2026-10-10T10:00:00.000Z' },
+  );
+  assert.equal(invalid.ok, false);
+  assert.ok(invalid.errors['creation.subject']);
+  assert.ok(invalid.errors['creation.body_text']);
+  assert.ok(invalid.errors['creation.send_at']);
+  assert.ok(invalid.errors['deadline.send_at']);
+  assert.ok(invalid.errors['deadline.body_unconfirmed_text']);
+  assert.ok(invalid.errors['followup.send_at']);
+
+  // Deadline email skips student with participation_response = 'not_attending', manual resend logs 'non_partecipa'
+  const cronSecret = 'cron-secret-decline-test-12345';
+  const adminId = randomUUID();
+  const studentYesId = randomUUID();
+  const studentNoId = randomUUID();
+  const eventId = randomUUID();
+  const deadlineEmailId = randomUUID();
+
+  const fakeAdmin = createFakeSupabaseAdmin({
+    profiles: [
+      { id: adminId, email: 'admin@esempio.it', full_name: 'Admin', role: 'admin', is_active: true },
+      { id: studentYesId, email: 'si@esempio.it', full_name: 'Studente Si', role: 'member', is_active: true },
+      { id: studentNoId, email: 'no@esempio.it', full_name: 'Studente No', role: 'member', is_active: true },
+    ],
+    events: [
+      {
+        id: eventId,
+        title: 'Gita Museo',
+        deadline: '2026-10-10T10:00:00.000Z',
+        event_date: '2026-10-18',
+        payment_enabled: false,
+        is_archived: false,
+      },
+    ],
+    event_members: [
+      { event_id: eventId, member_id: studentYesId, participation_response: 'attending' },
+      { event_id: eventId, member_id: studentNoId, participation_response: 'not_attending' },
+    ],
+    event_emails: [
+      {
+        id: deadlineEmailId,
+        event_id: eventId,
+        email_type: 'deadline',
+        enabled: true,
+        send_at: '2026-10-10T10:00:00.000Z',
+        status: 'scheduled',
+        subject: 'Esito {{event_title}}',
+        body_text: 'CONFERMATO {{member_name}}',
+        body_unconfirmed_text: 'NON CONF {{member_name}}',
+        retry_count: 0,
+      },
+    ],
+    tokens: { 'admin-jwt': adminId },
+  });
+
+  const sent = [];
+  const handler = createSendEventEmailsHandler({
+    supabaseAdmin: fakeAdmin,
+    gmailUser: 'admin@gmail.com',
+    gmailAppPassword: 'abcdefghijklmnop',
+    cronSecret,
+    throttleDelayMs: 0,
+    nowFn: () => new Date('2026-10-10T10:05:00.000Z'),
+    transport: {
+      host: 'smtp.gmail.com',
+      port: 465,
+      async sendEmail(msg) {
+        sent.push(msg);
+        return { ok: true, to: msg.to };
+      },
+    },
+  });
+
+  const cronRes = await handler(
+    new Request('https://fn.test/send-event-emails', {
+      method: 'POST',
+      headers: { 'x-cron-secret': cronSecret },
+      body: JSON.stringify({ action: 'process_due' }),
+    }),
+  );
+  assert.equal(cronRes.status, 200);
+  const cronJson = await cronRes.json();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, 'si@esempio.it');
+  assert.equal(cronJson.results[0].skippedDeclinedCount, 1);
+
+  const resendRes = await handler(
+    new Request('https://fn.test/send-event-emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-jwt' },
+      body: JSON.stringify({
+        action: 'resend_member',
+        event_email_id: deadlineEmailId,
+        member_id: studentNoId,
+      }),
+    }),
+  );
+  assert.equal(resendRes.status, 200);
+  const resendJson = await resendRes.json();
+  assert.equal(resendJson.participationStatus, 'non_partecipa');
 });
