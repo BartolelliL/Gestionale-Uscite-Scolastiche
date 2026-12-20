@@ -1,4 +1,4 @@
--- Group Hub — Configurazione scheduler automatico pg_cron + pg_net + Vault
+-- 4F — Configurazione scheduler automatico pg_cron + pg_net + Vault
 -- Esegui questo script nel SQL Editor di Supabase SOLO DOPO aver:
 --   1) applicato tutte le migrazioni fino a 202612200001_roles_teacher_and_participation.sql,
 --   2) salvato i segreti GMAIL_USER, GMAIL_APP_PASSWORD, EMAIL_CRON_SECRET, SITE_URL,
@@ -29,40 +29,40 @@ BEGIN
 
   SELECT id INTO v_existing_url_id
   FROM vault.secrets
-  WHERE name = 'group_hub_project_url'
+  WHERE name = '4f_project_url'
   LIMIT 1;
 
   IF v_existing_url_id IS NULL THEN
     PERFORM vault.create_secret(
       v_project_url,
-      'group_hub_project_url',
-      'URL pubblico del progetto Supabase per il cron email di Group Hub'
+      '4f_project_url',
+      'URL pubblico del progetto Supabase per il cron email di 4F'
     );
   ELSE
     PERFORM vault.update_secret(
       v_existing_url_id,
       v_project_url,
-      'group_hub_project_url',
-      'URL pubblico del progetto Supabase per il cron email di Group Hub'
+      '4f_project_url',
+      'URL pubblico del progetto Supabase per il cron email di 4F'
     );
   END IF;
 
   SELECT id INTO v_existing_secret_id
   FROM vault.secrets
-  WHERE name = 'group_hub_email_cron_secret'
+  WHERE name = '4f_email_cron_secret'
   LIMIT 1;
 
   IF v_existing_secret_id IS NULL THEN
     PERFORM vault.create_secret(
       v_cron_secret,
-      'group_hub_email_cron_secret',
+      '4f_email_cron_secret',
       'Segreto condiviso x-cron-secret per send-event-emails'
     );
   ELSE
     PERFORM vault.update_secret(
       v_existing_secret_id,
       v_cron_secret,
-      'group_hub_email_cron_secret',
+      '4f_email_cron_secret',
       'Segreto condiviso x-cron-secret per send-event-emails'
     );
   END IF;
@@ -72,18 +72,18 @@ $$;
 -- Rimuovi eventuali job precedenti con lo stesso nome (idempotente)
 SELECT cron.unschedule(jobid)
 FROM cron.job
-WHERE jobname IN ('group-hub-send-due-emails', 'group-hub-cleanup-cron-history');
+WHERE jobname IN ('4f-send-due-emails', '4f-cleanup-cron-history');
 
 -- 1) Controlla le email in scadenza ogni 5 minuti (tutti gli orari pg_cron sono in UTC)
 SELECT cron.schedule(
-  'group-hub-send-due-emails',
+  '4f-send-due-emails',
   '*/5 * * * *',
   $$
   SELECT net.http_post(
     url := (
       SELECT decrypted_secret
       FROM vault.decrypted_secrets
-      WHERE name = 'group_hub_project_url'
+      WHERE name = '4f_project_url'
       LIMIT 1
     ) || '/functions/v1/send-event-emails',
     headers := jsonb_build_object(
@@ -91,7 +91,7 @@ SELECT cron.schedule(
       'x-cron-secret', (
         SELECT decrypted_secret
         FROM vault.decrypted_secrets
-        WHERE name = 'group_hub_email_cron_secret'
+        WHERE name = '4f_email_cron_secret'
         LIMIT 1
       )
     ),
@@ -103,7 +103,7 @@ SELECT cron.schedule(
 
 -- 2) Pulizia settimanale della cronologia cron.job_run_details (> 7 giorni) per preservare i 500 MB Free
 SELECT cron.schedule(
-  'group-hub-cleanup-cron-history',
+  '4f-cleanup-cron-history',
   '0 3 * * 0',
   $$
   DELETE FROM cron.job_run_details
@@ -114,5 +114,5 @@ SELECT cron.schedule(
 -- Verifica i job pianificati
 SELECT jobid, jobname, schedule, active
 FROM cron.job
-WHERE jobname LIKE 'group-hub-%'
+WHERE jobname LIKE '4f-%'
 ORDER BY jobname;

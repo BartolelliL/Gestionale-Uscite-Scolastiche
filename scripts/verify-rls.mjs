@@ -85,7 +85,7 @@ function extractSignedUrl(data) {
 }
 
 function printSummary(results, passed, logger) {
-  logger.log('\nGroup Hub — Live RLS & Storage Verification');
+  logger.log('\n4F — Live RLS & Storage Verification');
   logger.log('='.repeat(72));
   for (const item of results) {
     const badge = item.skipped ? 'SKIP' : item.ok ? 'PASS' : 'FAIL';

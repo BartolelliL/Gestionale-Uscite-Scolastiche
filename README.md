@@ -1,4 +1,4 @@
-# Group Hub
+# 4F
 
 Portale privato gratuito per la gestione scolastica di eventi, consegna documenti, pagamenti ed email automatiche. Frontend statico zero-build in `docs/` (GitHub Pages) + backend **Supabase Free** (Postgres RLS, Storage privato, Edge Functions, `pg_cron` + Gmail SMTP porta 465).
 

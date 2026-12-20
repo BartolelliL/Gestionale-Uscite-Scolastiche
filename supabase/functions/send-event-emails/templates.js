@@ -84,7 +84,7 @@ export const EMAIL_PLACEHOLDERS = Object.freeze([
     key: 'site_url',
     token: '{{site_url}}',
     label: 'Link al portale',
-    description: 'Indirizzo HTTPS del sito Group Hub',
+    description: 'Indirizzo HTTPS del sito 4F',
   }),
 ]);
 

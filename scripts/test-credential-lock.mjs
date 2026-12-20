@@ -74,7 +74,7 @@ async function apiRequest(fetchImpl, baseUrl, path, { method = 'GET', headers, b
 }
 
 function printSummary(results, passed, logger) {
-  logger.log('\nGroup Hub — Live Credential-Lock Verification');
+  logger.log('\n4F — Live Credential-Lock Verification');
   logger.log('='.repeat(72));
   for (const item of results) {
     const badge = item.ok ? 'PASS' : item.skipped ? 'SKIP' : 'FAIL';

@@ -1,5 +1,5 @@
 export const CONFIG = {
-  APP_NAME: 'Group Hub',
+  APP_NAME: '4F',
   SUPABASE_URL: 'https://jeghgkfbtdjicugguyux.supabase.co',
   SUPABASE_PUBLIC_KEY: 'sb_publishable_pc_p9X5hQYd_zT4bb4P4zw_z4ylzfQh',
   MAX_FILE_SIZE_BYTES: 10 * 1024 * 1024, // 10 MB

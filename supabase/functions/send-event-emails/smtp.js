@@ -146,7 +146,7 @@ export function resolveEhloDomain(siteUrl = '') {
       // Fallback below.
     }
   }
-  return 'group-hub.local';
+  return '4f.local';
 }
 
 function withTimeout(promise, timeoutMs, label) {
@@ -259,10 +259,10 @@ async function runCommand(conn, reader, cmd, expectedCodes, timeoutMs) {
 export function createGmailSmtpTransport({
   user,
   appPassword,
-  fromName = 'Group Hub',
+  fromName = '4F',
   host = GMAIL_SMTP_HOST,
   port = GMAIL_SMTP_PORT,
-  ehloDomain = 'group-hub.local',
+  ehloDomain = '4f.local',
   connectTls,
   timeoutMs = 15000,
   nowFn = () => new Date(),
@@ -287,7 +287,7 @@ export function createGmailSmtpTransport({
   const cleanDomain =
     typeof ehloDomain === 'string' && /^[a-z0-9.-]+$/i.test(ehloDomain.trim())
       ? ehloDomain.trim().toLowerCase()
-      : 'group-hub.local';
+      : '4f.local';
 
   const b64User = encodeBase64Utf8(cleanUser);
   const b64Password = encodeBase64Utf8(cleanPassword);
@@ -328,7 +328,7 @@ export function createGmailSmtpTransport({
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
         'Content-Transfer-Encoding: base64',
-        'X-Mailer: Group-Hub',
+        'X-Mailer: 4F',
         '',
         safeBody,
         '.',

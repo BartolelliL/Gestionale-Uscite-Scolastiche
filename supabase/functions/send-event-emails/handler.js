@@ -725,9 +725,9 @@ export function createSendEventEmailsHandler({
           try {
             await smtp.sendEmail({
               to: targetTo,
-              subject: 'Group Hub — Test SMTP Gmail porta 465',
+              subject: '4F — Test SMTP Gmail porta 465',
               text: [
-                'Questo è un messaggio di prova inviato dalla Edge Function send-event-emails di Group Hub.',
+                'Questo è un messaggio di prova inviato dalla Edge Function send-event-emails di 4F.',
                 `Host: ${smtp.host || 'smtp.gmail.com'} | Porta: ${smtp.port || 465} (TLS implicito)`,
                 `Data UTC: ${nowFn().toISOString()}`,
               ].join('\n\n'),
